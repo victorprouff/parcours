@@ -1,7 +1,7 @@
 # parcours
 
 Petit logiciel de bureau (Rust + egui) pour créer des entraînements de course à pied
-et les déposer directement sur une montre Garmin (testé pour une Instinct 2 Solar),
+et les déposer directement sur une montre Garmin (prévu pour une Instinct 2 Solar),
 sans passer par Garmin Connect.
 
 ![Aperçu](docs/apercu.png)
