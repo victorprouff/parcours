@@ -4,6 +4,8 @@ Petit logiciel de bureau (Rust + egui) pour créer des entraînements de course 
 et les déposer directement sur une montre Garmin (testé pour une Instinct 2 Solar),
 sans passer par Garmin Connect.
 
+![Aperçu](docs/apercu.png)
+
 ## Fonctionnalités
 
 - Étapes : échauffement, course, récupération, repos, retour au calme.
