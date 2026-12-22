@@ -1,0 +1,553 @@
+use crate::fit;
+use crate::model::{Duration, Intensity, Node, Repeat, Step, Target, Workout};
+use crate::storage::{self, Library};
+use crate::watch::{self, WatchWorkout};
+use eframe::egui::{self, Color32, ComboBox, DragValue, RichText};
+use std::path::PathBuf;
+
+/// Contenu de la montre branchée.
+struct WatchState {
+    workouts: Vec<WatchWorkout>,
+    /// Fichiers déposés dans `NewFiles` que la montre n'a pas encore importés.
+    pending: Vec<String>,
+}
+
+/// Suppression en attente de confirmation.
+#[derive(Clone, Copy)]
+enum Deletion {
+    /// Index dans la bibliothèque.
+    Library(usize),
+    /// Index dans `watch.workouts`.
+    Watch(usize),
+}
+
+pub struct ParcoursApp {
+    lib: Library,
+    selected: usize,
+    status: String,
+    saved_json: String,
+    dirty_since: Option<f64>,
+    /// `None` si la montre n'est pas branchée (ou le dossier d'export pas réglé).
+    watch: Option<WatchState>,
+    confirm_delete: Option<Deletion>,
+}
+
+impl ParcoursApp {
+    pub fn new() -> Self {
+        let lib = storage::load();
+        let saved_json = storage::to_json(&lib);
+        let mut app = Self {
+            lib,
+            selected: 0,
+            status: String::new(),
+            saved_json,
+            dirty_since: None,
+            watch: None,
+            confirm_delete: None,
+        };
+        app.refresh_watch();
+        app
+    }
+
+    fn refresh_watch(&mut self) {
+        let export = PathBuf::from(self.lib.export_dir.trim());
+        self.watch = watch::workouts_dir(&export)
+            .map(|dir| WatchState { workouts: watch::list(&dir), pending: watch::pending(&export) });
+        // Les index de la liste de la montre ont pu changer.
+        if matches!(self.confirm_delete, Some(Deletion::Watch(_))) {
+            self.confirm_delete = None;
+        }
+    }
+
+    /// Sauvegarde automatique, au plus une fois par seconde.
+    fn autosave(&mut self, now: f64) {
+        let json = storage::to_json(&self.lib);
+        if json == self.saved_json {
+            self.dirty_since = None;
+            return;
+        }
+        let since = *self.dirty_since.get_or_insert(now);
+        if now - since > 1.0 {
+            match storage::save_json(&json) {
+                Ok(()) => self.saved_json = json,
+                Err(e) => self.status = format!("Erreur de sauvegarde : {e}"),
+            }
+            self.dirty_since = None;
+        }
+    }
+
+    fn export_selected(&mut self) {
+        let Some(w) = self.lib.workouts.get_mut(self.selected) else { return };
+        if self.lib.export_dir.trim().is_empty() {
+            self.status = "Choisis d'abord un dossier d'export (ou « Détecter la montre »).".into();
+            return;
+        }
+        let bytes = fit::encode_workout(w, std::time::SystemTime::now());
+        let dir = PathBuf::from(self.lib.export_dir.trim());
+        self.status = match storage::export(&dir, &fit::file_name(w), &bytes) {
+            Ok(p) => {
+                let mut msg = format!("Exporté : {}. Débranche la montre pour qu'elle l'importe.", p.display());
+                // Modification d'un entraînement de la montre : on retire l'ancienne version.
+                if let Some(old) = w.watch_file.take().filter(|old| old.is_file()) {
+                    match std::fs::remove_file(&old) {
+                        Ok(()) => msg.push_str(" L'ancienne version a été retirée de la montre."),
+                        Err(e) => msg.push_str(&format!(" Impossible de retirer l'ancienne version : {e}")),
+                    }
+                }
+                msg
+            }
+            Err(e) => format!("Échec de l'export : {e}"),
+        };
+        self.refresh_watch();
+    }
+
+    /// Copie un entraînement de la montre dans la bibliothèque pour le modifier.
+    fn edit_from_watch(&mut self, i: usize) {
+        let Some(item) = self.watch.as_ref().and_then(|s| s.workouts.get(i)) else { return };
+        let Some(workout) = item.workout.clone() else { return };
+        let linked = self.lib.workouts.iter().position(|w| w.watch_file.as_deref() == Some(item.path.as_path()));
+        self.selected = linked.unwrap_or_else(|| {
+            self.lib.workouts.push(workout);
+            self.lib.workouts.len() - 1
+        });
+        self.status = format!(
+            "« {} » est ouvert dans l'éditeur : à l'export, il remplacera la version de la montre.",
+            item.name
+        );
+    }
+
+    fn delete_from_watch(&mut self, i: usize) {
+        let Some(item) = self.watch.as_ref().and_then(|s| s.workouts.get(i)) else { return };
+        let (path, name) = (item.path.clone(), item.name.clone());
+        self.status = match std::fs::remove_file(&path) {
+            Ok(()) => {
+                for w in &mut self.lib.workouts {
+                    if w.watch_file.as_deref() == Some(path.as_path()) {
+                        w.watch_file = None;
+                    }
+                }
+                format!("« {name} » a été supprimé de la montre.")
+            }
+            Err(e) => format!("Impossible de supprimer « {name} » : {e}"),
+        };
+        self.refresh_watch();
+    }
+
+    fn watch_panel(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal(|ui| {
+            ui.heading("Sur la montre");
+            if ui.small_button("🔄").on_hover_text("Relire la montre").clicked() {
+                self.refresh_watch();
+            }
+        });
+        ui.separator();
+        let Some(state) = &self.watch else {
+            ui.label("Montre non détectée : branche-la, puis clique sur « Détecter la montre ».");
+            return;
+        };
+        if !state.pending.is_empty() {
+            ui.label(
+                RichText::new("En attente d'import (débranche la montre pour qu'elle les intègre) :")
+                    .color(Color32::from_rgb(230, 160, 40)),
+            );
+            for name in &state.pending {
+                ui.label(RichText::new(format!("• {name}")).small());
+            }
+            ui.separator();
+        }
+        if state.workouts.is_empty() {
+            ui.label("Aucun entraînement sur la montre.");
+        }
+        let mut edit = None;
+        egui::ScrollArea::vertical().id_salt("montre").show(ui, |ui| {
+            for (i, item) in state.workouts.iter().enumerate() {
+                ui.horizontal(|ui| {
+                    if ui.small_button("🗑").on_hover_text("Supprimer de la montre").clicked() {
+                        self.confirm_delete = Some(Deletion::Watch(i));
+                    }
+                    let editable = item.workout.is_some();
+                    let mut button = ui
+                        .add_enabled(editable, egui::Button::new("✏").small())
+                        .on_disabled_hover_text(item.problem.clone().unwrap_or_default());
+                    if item.lossy {
+                        button = button.on_hover_text(
+                            "Modifier (certains réglages non gérés par l'application seront simplifiés)",
+                        );
+                    } else {
+                        button = button.on_hover_text("Modifier");
+                    }
+                    if button.clicked() {
+                        edit = Some(i);
+                    }
+                    let label = ui.label(if editable { RichText::new(&item.name) } else { RichText::new(&item.name).weak() });
+                    if let Some(w) = &item.workout {
+                        label.on_hover_text(summary_text(w));
+                    }
+                });
+            }
+        });
+        if let Some(i) = edit {
+            self.edit_from_watch(i);
+        }
+    }
+
+    fn delete_dialog(&mut self, ctx: &egui::Context) {
+        let Some(deletion) = self.confirm_delete else { return };
+        let target = match deletion {
+            Deletion::Library(i) => self.lib.workouts.get(i).map(|w| {
+                let name = if w.name.is_empty() { "(sans nom)" } else { &w.name };
+                let mut text = format!("« {name} » sera retiré de la bibliothèque.");
+                if w.watch_file.is_some() {
+                    text.push_str("\nSa version sur la montre est conservée.");
+                }
+                ("Supprimer de la bibliothèque ?", text)
+            }),
+            Deletion::Watch(i) => self.watch.as_ref().and_then(|s| s.workouts.get(i)).map(|w| {
+                ("Supprimer de la montre ?", format!("« {} » sera effacé définitivement de la montre.", w.name))
+            }),
+        };
+        let Some((title, text)) = target else {
+            self.confirm_delete = None;
+            return;
+        };
+        let mut confirmed = false;
+        let mut cancelled = false;
+        let modal = egui::Modal::new(egui::Id::unique("confirmer_suppression")).show(ctx, |ui| {
+            ui.heading(title);
+            ui.label(text);
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                if ui.button(RichText::new("Supprimer").color(Color32::from_rgb(220, 70, 60))).clicked() {
+                    confirmed = true;
+                }
+                if ui.button("Annuler").clicked() {
+                    cancelled = true;
+                }
+            });
+        });
+        if confirmed {
+            self.confirm_delete = None;
+            match deletion {
+                Deletion::Library(i) => self.delete_from_library(i),
+                Deletion::Watch(i) => self.delete_from_watch(i),
+            }
+        } else if cancelled || modal.should_close() {
+            self.confirm_delete = None;
+        }
+    }
+
+    fn delete_from_library(&mut self, i: usize) {
+        if i >= self.lib.workouts.len() {
+            return;
+        }
+        self.lib.workouts.remove(i);
+        // On garde la sélection sur le même entraînement.
+        if self.selected > i {
+            self.selected -= 1;
+        }
+        self.selected = self.selected.min(self.lib.workouts.len().saturating_sub(1));
+    }
+
+    fn library_panel(&mut self, ui: &mut egui::Ui) {
+        ui.heading("Entraînements");
+        ui.horizontal(|ui| {
+            if ui.button("+ Nouveau").clicked() {
+                self.lib.workouts.push(Workout::new("Nouvel entraînement"));
+                self.selected = self.lib.workouts.len() - 1;
+            }
+            if ui.button("Dupliquer").clicked()
+                && let Some(w) = self.lib.workouts.get(self.selected).cloned()
+            {
+                self.lib.workouts.push(Workout { name: format!("{} (copie)", w.name), watch_file: None, ..w });
+                self.selected = self.lib.workouts.len() - 1;
+            }
+        });
+        ui.separator();
+        egui::ScrollArea::vertical().show(ui, |ui| {
+            for (i, w) in self.lib.workouts.iter().enumerate() {
+                ui.horizontal(|ui| {
+                    if ui.small_button("🗑").on_hover_text("Supprimer").clicked() {
+                        self.confirm_delete = Some(Deletion::Library(i));
+                    }
+                    let name = if w.name.is_empty() { "(sans nom)" } else { &w.name };
+                    if ui.selectable_label(i == self.selected, name).clicked() {
+                        self.selected = i;
+                    }
+                    if w.watch_file.is_some() {
+                        ui.label("⌚").on_hover_text("Remplacera sa version sur la montre à l'export");
+                    }
+                });
+            }
+        });
+    }
+
+    fn export_bar(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal(|ui| {
+            ui.label("Dossier d'export :");
+            ui.add(egui::TextEdit::singleline(&mut self.lib.export_dir).desired_width(320.0).hint_text("…/GARMIN/NewFiles"));
+            if ui.button("Détecter la montre").clicked() {
+                match storage::detect_watch() {
+                    Some(p) => {
+                        self.lib.export_dir = p.display().to_string();
+                        self.status = "Montre trouvée.".into();
+                        self.refresh_watch();
+                    }
+                    None => self.status = "Aucun volume avec un dossier GARMIN trouvé.".into(),
+                }
+            }
+            let current = self.lib.workouts.get(self.selected);
+            let label = match current {
+                Some(w) if w.watch_file.is_some() => "Remplacer sur la montre",
+                _ => "Exporter en .fit",
+            };
+            if ui.add_enabled(current.is_some(), egui::Button::new(RichText::new(label).strong())).clicked() {
+                self.export_selected();
+            }
+        });
+        if !self.status.is_empty() {
+            ui.label(RichText::new(&self.status).weak());
+        }
+    }
+}
+
+impl eframe::App for ParcoursApp {
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        egui::Panel::bottom("export").show(ui, |ui| {
+            ui.add_space(4.0);
+            self.export_bar(ui);
+            ui.add_space(4.0);
+        });
+        egui::Panel::left("bibliotheque").default_size(220.0).show(ui, |ui| self.library_panel(ui));
+        egui::Panel::right("montre").default_size(240.0).show(ui, |ui| self.watch_panel(ui));
+        egui::CentralPanel::default().show(ui, |ui| match self.lib.workouts.get_mut(self.selected) {
+            Some(w) => workout_editor(ui, w),
+            None => {
+                ui.label("Crée un entraînement avec « + Nouveau ».");
+            }
+        });
+        self.delete_dialog(&ui.ctx().clone());
+        let now = ui.input(|i| i.time);
+        self.autosave(now);
+        if self.dirty_since.is_some() {
+            ui.ctx().request_repaint_after(std::time::Duration::from_millis(500));
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Éditeur
+
+fn workout_editor(ui: &mut egui::Ui, w: &mut Workout) {
+    ui.horizontal(|ui| {
+        ui.label("Nom :");
+        ui.add(egui::TextEdit::singleline(&mut w.name).desired_width(300.0));
+    });
+    ui.label(summary_text(w));
+    let mut unlink = false;
+    if let Some(path) = &w.watch_file {
+        ui.horizontal(|ui| {
+            let file = path.file_name().unwrap_or_default().to_string_lossy();
+            ui.label(RichText::new(format!("⌚ Remplacera {file} sur la montre à l'export.")).weak());
+            unlink = ui.small_button("Ne pas remplacer").clicked();
+        });
+    }
+    if unlink {
+        w.watch_file = None;
+    }
+    ui.separator();
+    egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
+        nodes_editor(ui, &mut w.nodes);
+    });
+}
+
+enum Action {
+    Up(usize),
+    Down(usize),
+    Duplicate(usize),
+    Delete(usize),
+}
+
+fn nodes_editor(ui: &mut egui::Ui, nodes: &mut Vec<Node>) {
+    let mut action = None;
+    let len = nodes.len();
+    for (i, node) in nodes.iter_mut().enumerate() {
+        ui.push_id(i, |ui| {
+            let color = match node {
+                Node::Step(s) => intensity_color(s.intensity),
+                Node::Repeat(_) => Color32::from_rgb(150, 150, 160),
+            };
+            egui::Frame::group(ui.style())
+                .stroke(egui::Stroke::new(1.5, color))
+                .inner_margin(6.0)
+                .show(ui, |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        if ui.add_enabled(i > 0, egui::Button::new("⬆").small()).clicked() {
+                            action = Some(Action::Up(i));
+                        }
+                        if ui.add_enabled(i + 1 < len, egui::Button::new("⬇").small()).clicked() {
+                            action = Some(Action::Down(i));
+                        }
+                        if ui.small_button("📋").on_hover_text("Dupliquer").clicked() {
+                            action = Some(Action::Duplicate(i));
+                        }
+                        if ui.small_button("🗑").on_hover_text("Supprimer").clicked() {
+                            action = Some(Action::Delete(i));
+                        }
+                        ui.separator();
+                        match node {
+                            Node::Step(step) => step_editor(ui, step),
+                            Node::Repeat(r) => {
+                                ui.label(RichText::new("Répéter").strong());
+                                ui.add(DragValue::new(&mut r.times).range(1..=99).suffix(" fois"));
+                            }
+                        }
+                    });
+                    if let Node::Repeat(r) = node {
+                        ui.indent("enfants", |ui| nodes_editor(ui, &mut r.children));
+                    }
+                });
+        });
+    }
+    match action {
+        Some(Action::Up(i)) => nodes.swap(i, i - 1),
+        Some(Action::Down(i)) => nodes.swap(i, i + 1),
+        Some(Action::Duplicate(i)) => nodes.insert(i + 1, nodes[i].clone()),
+        Some(Action::Delete(i)) => {
+            nodes.remove(i);
+        }
+        None => {}
+    }
+    ui.horizontal(|ui| {
+        if ui.button("+ Étape").clicked() {
+            nodes.push(Node::Step(Step::new(Intensity::Active, Duration::Time { seconds: 300 }, Target::Open)));
+        }
+        if ui.button("+ Répétition").clicked() {
+            nodes.push(Node::Repeat(Repeat {
+                times: 5,
+                children: vec![
+                    Node::Step(Step::new(Intensity::Active, Duration::Time { seconds: 60 }, Target::Open)),
+                    Node::Step(Step::new(Intensity::Recovery, Duration::Time { seconds: 60 }, Target::Open)),
+                ],
+            }));
+        }
+    });
+}
+
+fn step_editor(ui: &mut egui::Ui, step: &mut Step) {
+    ComboBox::from_id_salt("intensite")
+        .selected_text(RichText::new(step.intensity.label()).color(intensity_color(step.intensity)))
+        .width(130.0)
+        .show_ui(ui, |ui| {
+            for i in Intensity::ALL {
+                ui.selectable_value(&mut step.intensity, i, i.label());
+            }
+        });
+
+    // Durée
+    let d = step.duration;
+    ComboBox::from_id_salt("duree").selected_text(d.label()).width(90.0).show_ui(ui, |ui| {
+        let seconds = match d { Duration::Time { seconds } => seconds, _ => 300 };
+        let meters = match d { Duration::Distance { meters } => meters, _ => 1000 };
+        for option in [Duration::Time { seconds }, Duration::Distance { meters }, Duration::LapButton] {
+            let label = option.label();
+            ui.selectable_value(&mut step.duration, option, label);
+        }
+    });
+    match &mut step.duration {
+        Duration::Time { seconds } => {
+            mmss_editor(ui, seconds, 0..=600);
+            ui.label("min");
+        }
+        Duration::Distance { meters } => {
+            ui.add(DragValue::new(meters).range(10..=100_000).speed(10).suffix(" m"));
+        }
+        Duration::LapButton => {}
+    }
+    ui.separator();
+
+    // Cible
+    let t = step.target;
+    ComboBox::from_id_salt("cible").selected_text(t.label()).width(100.0).show_ui(ui, |ui| {
+        let options = [
+            Target::Open,
+            if let Target::Pace { .. } = t { t } else { Target::Pace { fast: 300, slow: 330 } },
+            if let Target::Speed { .. } = t { t } else { Target::Speed { min: 10.0, max: 12.0 } },
+            if let Target::HrZone { .. } = t { t } else { Target::HrZone { zone: 2 } },
+            if let Target::HrRange { .. } = t { t } else { Target::HrRange { low: 140, high: 155 } },
+        ];
+        for option in options {
+            let label = option.label();
+            ui.selectable_value(&mut step.target, option, label);
+        }
+    });
+    match &mut step.target {
+        Target::Open => {}
+        Target::Pace { fast, slow } => {
+            mmss_editor(ui, fast, 1..=20);
+            ui.label("à");
+            mmss_editor(ui, slow, 1..=20);
+            ui.label("min/km");
+        }
+        Target::Speed { min, max } => {
+            ui.add(DragValue::new(min).range(1.0..=40.0).speed(0.1).fixed_decimals(1));
+            ui.label("à");
+            ui.add(DragValue::new(max).range(1.0..=40.0).speed(0.1).fixed_decimals(1).suffix(" km/h"));
+        }
+        Target::HrZone { zone } => {
+            ui.add(DragValue::new(zone).range(1..=5).prefix("Z"));
+        }
+        Target::HrRange { low, high } => {
+            ui.add(DragValue::new(low).range(40..=220));
+            ui.label("à");
+            ui.add(DragValue::new(high).range(40..=220).suffix(" bpm"));
+        }
+    }
+    ui.separator();
+    ui.add(egui::TextEdit::singleline(&mut step.name).hint_text("note").desired_width(110.0));
+}
+
+/// Éditeur « m:ss » pour une valeur en secondes.
+fn mmss_editor(ui: &mut egui::Ui, total: &mut u32, minutes: std::ops::RangeInclusive<u32>) {
+    let range = (*minutes.start() * 60).max(1)..=*minutes.end() * 60 + 59;
+    ui.add(
+        DragValue::new(total)
+            .range(range)
+            .speed(1.0)
+            .custom_formatter(|v, _| format!("{}:{:02}", v as u32 / 60, v as u32 % 60))
+            .custom_parser(parse_mmss),
+    );
+}
+
+/// Accepte « 4:30 », « 4 » (minutes) ou « 4:5 ».
+fn parse_mmss(s: &str) -> Option<f64> {
+    let s = s.trim();
+    match s.split_once(':') {
+        Some((m, sec)) => Some(m.trim().parse::<u32>().ok()? as f64 * 60.0 + sec.trim().parse::<u32>().ok()?.min(59) as f64),
+        None => Some(s.parse::<f64>().ok()? * 60.0),
+    }
+}
+
+fn intensity_color(i: Intensity) -> Color32 {
+    match i {
+        Intensity::Warmup => Color32::from_rgb(230, 160, 40),
+        Intensity::Active => Color32::from_rgb(220, 70, 60),
+        Intensity::Recovery => Color32::from_rgb(70, 150, 220),
+        Intensity::Rest => Color32::from_rgb(120, 120, 200),
+        Intensity::Cooldown => Color32::from_rgb(80, 180, 110),
+    }
+}
+
+fn summary_text(w: &Workout) -> String {
+    let s = w.summary();
+    format!(
+        "Total estimé : {} · {:.2} km{}",
+        fmt_hms(s.seconds.round() as u32),
+        s.meters / 1000.0,
+        if s.incomplete { " (hors étapes non estimables)" } else { "" }
+    )
+}
+
+fn fmt_hms(secs: u32) -> String {
+    let (h, m, s) = (secs / 3600, secs / 60 % 60, secs % 60);
+    if h > 0 { format!("{h}h{m:02}") } else { format!("{m}min{s:02}") }
+}
