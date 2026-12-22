@@ -4,6 +4,7 @@ mod app;
 mod fit;
 mod model;
 mod storage;
+mod update;
 mod watch;
 
 fn main() -> eframe::Result {
@@ -15,5 +16,5 @@ fn main() -> eframe::Result {
             .with_icon(eframe::icon_data::from_png_bytes(include_bytes!("../assets/icon.png")).unwrap_or_default()),
         ..Default::default()
     };
-    eframe::run_native("parcours", options, Box::new(|_cc| Ok(Box::new(app::ParcoursApp::new()))))
+    eframe::run_native("parcours", options, Box::new(|cc| Ok(Box::new(app::ParcoursApp::new(&cc.egui_ctx)))))
 }

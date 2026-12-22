@@ -1,6 +1,7 @@
 use crate::fit;
 use crate::model::{Duration, Intensity, Node, Repeat, Step, Target, Workout};
 use crate::storage::{self, Library};
+use crate::update::{self, Release};
 use crate::watch::{self, WatchWorkout};
 use eframe::egui::{self, Color32, ComboBox, DragValue, RichText};
 use std::path::PathBuf;
@@ -30,10 +31,14 @@ pub struct ParcoursApp {
     /// `None` si la montre n'est pas branchée (ou le dossier d'export pas réglé).
     watch: Option<WatchState>,
     confirm_delete: Option<Deletion>,
+    /// Réponse de la vérification de mise à jour, tant qu'elle n'est pas arrivée.
+    update_rx: Option<std::sync::mpsc::Receiver<Release>>,
+    /// Nouvelle version disponible (le bandeau disparaît si on le ferme).
+    update: Option<Release>,
 }
 
 impl ParcoursApp {
-    pub fn new() -> Self {
+    pub fn new(ctx: &egui::Context) -> Self {
         let lib = storage::load();
         let saved_json = storage::to_json(&lib);
         let mut app = Self {
@@ -44,6 +49,8 @@ impl ParcoursApp {
             dirty_since: None,
             watch: None,
             confirm_delete: None,
+            update_rx: Some(update::check_in_background(ctx.clone())),
+            update: None,
         };
         app.refresh_watch();
         app
@@ -191,6 +198,36 @@ impl ParcoursApp {
         }
     }
 
+    fn update_banner(&mut self, ui: &mut egui::Ui) {
+        if let Some(rx) = &self.update_rx {
+            match rx.try_recv() {
+                Ok(release) => {
+                    self.update = Some(release);
+                    self.update_rx = None;
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => self.update_rx = None,
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+            }
+        }
+        let Some(release) = &self.update else { return };
+        let mut close = false;
+        egui::Panel::top("mise_a_jour").show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new(format!("La version {} de Parcours est disponible.", release.version))
+                        .color(Color32::from_rgb(230, 160, 40))
+                        .strong(),
+                );
+                ui.hyperlink_to("Télécharger", &release.url);
+                ui.label(RichText::new(format!("(tu as la {})", update::CURRENT)).weak());
+                close = ui.small_button("✖").on_hover_text("Masquer jusqu'au prochain lancement").clicked();
+            });
+        });
+        if close {
+            self.update = None;
+        }
+    }
+
     fn delete_dialog(&mut self, ctx: &egui::Context) {
         let Some(deletion) = self.confirm_delete else { return };
         let target = match deletion {
@@ -303,6 +340,9 @@ impl ParcoursApp {
             if ui.add_enabled(current.is_some(), egui::Button::new(RichText::new(label).strong())).clicked() {
                 self.export_selected();
             }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.label(RichText::new(format!("v{}", update::CURRENT)).weak());
+            });
         });
         if !self.status.is_empty() {
             ui.label(RichText::new(&self.status).weak());
@@ -312,6 +352,7 @@ impl ParcoursApp {
 
 impl eframe::App for ParcoursApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        self.update_banner(ui);
         egui::Panel::bottom("export").show(ui, |ui| {
             ui.add_space(4.0);
             self.export_bar(ui);
