@@ -4,6 +4,7 @@ mod app;
 mod fit;
 mod model;
 mod storage;
+mod watch;
 
 fn main() -> eframe::Result {
     let options = eframe::NativeOptions {

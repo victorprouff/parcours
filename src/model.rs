@@ -106,6 +106,9 @@ pub enum Node {
 pub struct Workout {
     pub name: String,
     pub nodes: Vec<Node>,
+    /// Fichier de la montre dont provient cet entraînement : il sera remplacé à l'export.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub watch_file: Option<std::path::PathBuf>,
 }
 
 /// Totaux estimés d'un entraînement.
@@ -119,7 +122,7 @@ pub struct Summary {
 
 impl Workout {
     pub fn new(name: impl Into<String>) -> Self {
-        Self { name: name.into(), nodes: Vec::new() }
+        Self { name: name.into(), nodes: Vec::new(), watch_file: None }
     }
 
     pub fn example() -> Self {
@@ -152,6 +155,7 @@ impl Workout {
                     Target::HrZone { zone: 1 },
                 )),
             ],
+            watch_file: None,
         }
     }
 

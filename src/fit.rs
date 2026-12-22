@@ -7,11 +7,16 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 /// Secondes entre l'époque Unix et l'époque FIT (31/12/1989 00:00 UTC).
 const FIT_EPOCH_OFFSET: u64 = 631_065_600;
-const PROFILE_VERSION: u16 = 2132;
-/// Fabricant « development » du profil FIT.
-const MANUFACTURER_DEVELOPMENT: u16 = 255;
+/// On imite les fichiers produits par Garmin Connect, seuls acceptés par la montre :
+/// protocole 1.0, profil 21.194, fabricant Garmin, produit « connect ».
+const PROTOCOL_VERSION: u8 = 0x10;
+const PROFILE_VERSION: u16 = 21194;
+const MANUFACTURER_GARMIN: u16 = 1;
+const PRODUCT_CONNECT: u16 = 65534;
+const SOFTWARE_VERSION: u16 = 2603;
 
 const MESG_FILE_ID: u16 = 0;
+const MESG_FILE_CREATOR: u16 = 49;
 const MESG_WORKOUT: u16 = 26;
 const MESG_WORKOUT_STEP: u16 = 27;
 
@@ -29,13 +34,13 @@ const TARGET_SPEED: u8 = 0;
 const TARGET_HEART_RATE: u8 = 1;
 const TARGET_OPEN: u8 = 2;
 
-const ENUM_INVALID: u8 = 0xFF;
 const U32_INVALID: u32 = 0xFFFF_FFFF;
 
 const NAME_SIZE: usize = 32;
 
 enum Value {
     Enum(u8),
+    U8(u8),
     U16(u16),
     U32(u32),
     U32z(u32),
@@ -46,6 +51,7 @@ impl Value {
     fn base_type(&self) -> (u8, u8) {
         match self {
             Value::Enum(_) => (0x00, 1),
+            Value::U8(_) => (0x02, 1),
             Value::U16(_) => (0x84, 2),
             Value::U32(_) => (0x86, 4),
             Value::U32z(_) => (0x8C, 4),
@@ -55,7 +61,7 @@ impl Value {
 
     fn write(&self, out: &mut Vec<u8>) {
         match self {
-            Value::Enum(v) => out.push(*v),
+            Value::Enum(v) | Value::U8(v) => out.push(*v),
             Value::U16(v) => out.extend_from_slice(&v.to_le_bytes()),
             Value::U32(v) | Value::U32z(v) => out.extend_from_slice(&v.to_le_bytes()),
             Value::Str(s, size) => {
@@ -117,7 +123,7 @@ impl FitWriter {
     fn finish(self) -> Vec<u8> {
         let mut out = Vec::with_capacity(self.records.len() + 16);
         out.push(14);
-        out.push(0x20); // protocole 2.0
+        out.push(PROTOCOL_VERSION);
         out.extend_from_slice(&PROFILE_VERSION.to_le_bytes());
         out.extend_from_slice(&(self.records.len() as u32).to_le_bytes());
         out.extend_from_slice(b".FIT");
@@ -173,6 +179,9 @@ fn step_fields(index: u16, step: &FlatStep) -> Vec<(u8, Value)> {
     let mut f = vec![(254, Value::U16(index))];
     match step {
         FlatStep::Step(s) => {
+            if !s.name.trim().is_empty() {
+                f.push((0, Value::Str(s.name.clone(), NAME_SIZE)));
+            }
             let (dur_type, dur_value) = match s.duration {
                 Duration::Time { seconds } => (DURATION_TIME, seconds * 1000),
                 Duration::Distance { meters } => (DURATION_DISTANCE, meters * 100),
@@ -193,7 +202,6 @@ fn step_fields(index: u16, step: &FlatStep) -> Vec<(u8, Value)> {
                 }
             };
             f.extend([
-                (0, Value::Str(s.name.clone(), NAME_SIZE)),
                 (1, Value::Enum(dur_type)),
                 (2, Value::U32(dur_value)),
                 (3, Value::Enum(tgt_type)),
@@ -207,7 +215,6 @@ fn step_fields(index: u16, step: &FlatStep) -> Vec<(u8, Value)> {
             f.extend([
                 (1, Value::Enum(DURATION_REPEAT_UNTIL_STEPS_CMPLT)),
                 (2, Value::U32(*from as u32)),
-                (3, Value::Enum(ENUM_INVALID)),
                 (4, Value::U32(*times)),
             ]);
         }
@@ -227,12 +234,13 @@ pub fn encode_workout(workout: &Workout, created: SystemTime) -> Vec<u8> {
         MESG_FILE_ID,
         &[
             (0, Value::Enum(FILE_TYPE_WORKOUT)),
-            (1, Value::U16(MANUFACTURER_DEVELOPMENT)),
-            (2, Value::U16(0)),
+            (1, Value::U16(MANUFACTURER_GARMIN)),
+            (2, Value::U16(PRODUCT_CONNECT)),
             (3, Value::U32z(fit_time.max(1))),
             (4, Value::U32(fit_time)),
         ],
     );
+    w.message(MESG_FILE_CREATOR, &[(0, Value::U16(SOFTWARE_VERSION)), (1, Value::U8(0))]);
     w.message(
         MESG_WORKOUT,
         &[
@@ -241,6 +249,7 @@ pub fn encode_workout(workout: &Workout, created: SystemTime) -> Vec<u8> {
             (5, Value::U32z(CAPABILITIES_TCX)),
             (6, Value::U16(steps.len() as u16)),
             (8, Value::Str(workout.name.clone(), NAME_SIZE)),
+            (254, Value::U16(0)),
         ],
     );
     for (i, step) in steps.iter().enumerate() {
@@ -286,6 +295,13 @@ mod tests {
         let bytes = encode_workout(&Workout::example(), SystemTime::now());
         let records = fitparser::from_bytes(&bytes).expect("FIT valide");
 
+        // La montre ignore les fichiers qui ne ressemblent pas à ceux de Garmin Connect.
+        assert_eq!(bytes[1], 0x10);
+        let file_id = records.iter().find(|r| r.kind() == MesgNum::FileId).unwrap();
+        assert_eq!(field(file_id, "manufacturer"), V::String("garmin".into()));
+        assert_eq!(field(file_id, "garmin_product"), V::String("connect".into()));
+        assert!(records.iter().any(|r| r.kind() == MesgNum::FileCreator));
+
         let steps: Vec<_> = records.iter().filter(|r| r.kind() == MesgNum::WorkoutStep).collect();
         // échauffement, 400m, récup, répétition, retour au calme
         assert_eq!(steps.len(), 5);
@@ -320,6 +336,7 @@ mod tests {
                 }),
                 Node::Repeat(Repeat { times: 4, children: vec![] }),
             ],
+            watch_file: None,
         };
         let mut flat = Vec::new();
         flatten(&w.nodes, &mut flat);
