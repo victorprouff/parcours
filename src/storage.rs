@@ -60,8 +60,44 @@ pub fn detect_watch() -> Option<PathBuf> {
 }
 
 pub fn export(dir: &Path, file_name: &str, bytes: &[u8]) -> std::io::Result<PathBuf> {
-    std::fs::create_dir_all(dir)?;
+    if !dir.is_dir() {
+        // On ne crée que le dernier dossier (`NewFiles`) : si son parent manque,
+        // c'est que la montre n'est pas montée, et `create_dir_all` essaierait
+        // de créer le point de montage (d'où un « Permission denied » trompeur).
+        match dir.parent() {
+            Some(parent) if parent.is_dir() => std::fs::create_dir(dir)?,
+            _ => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::NotFound,
+                    format!("dossier {} introuvable : la montre est-elle branchée et montée ?", dir.display()),
+                ));
+            }
+        }
+    }
     let path = dir.join(file_name);
     std::fs::write(&path, bytes)?;
     Ok(path)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn export_refuses_missing_volume() {
+        let base = std::env::temp_dir().join(format!("parcours-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+
+        // Volume absent : erreur explicite, rien n'est créé.
+        let missing = base.join("GARMIN").join("NewFiles");
+        let err = export(&missing, "a.fit", b"x").unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::NotFound);
+        assert!(!base.exists());
+
+        // Volume présent sans NewFiles : le dossier est créé.
+        std::fs::create_dir_all(base.join("GARMIN")).unwrap();
+        let path = export(&missing, "a.fit", b"x").unwrap();
+        assert_eq!(std::fs::read(path).unwrap(), b"x");
+        std::fs::remove_dir_all(&base).unwrap();
+    }
 }
