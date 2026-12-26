@@ -1,6 +1,8 @@
 //! Lecture des entraînements présents sur la montre (`GARMIN/Workouts`).
 
-use crate::model::{Duration, Intensity, Node, Repeat, Step, Target, Workout};
+use crate::exercise::Exercise;
+use crate::fit::{SPORT_RUNNING, SPORT_TRAINING, SUB_SPORT_STRENGTH};
+use crate::model::{Duration, Intensity, Node, Repeat, Sport, Step, Target, Workout};
 use fitparser::de::{DecodeOption, from_bytes_with_options};
 use fitparser::profile::MesgNum;
 use fitparser::{FitDataRecord, Value};
@@ -10,7 +12,7 @@ use std::path::{Path, PathBuf};
 pub struct WatchWorkout {
     pub path: PathBuf,
     pub name: String,
-    /// Entraînement décodé, si c'est de la course à pied lisible.
+    /// Entraînement décodé, si c'est de la course à pied ou de la musculation.
     pub workout: Option<Workout>,
     /// Vrai si certaines étapes utilisent des réglages que l'application ne gère pas
     /// (cible de cadence, durée « jusqu'à une FC »…) et ont été simplifiées.
@@ -54,9 +56,10 @@ pub fn list(dir: &Path) -> Vec<WatchWorkout> {
             let fallback = path.file_stem().unwrap_or_default().to_string_lossy().into_owned();
             match std::fs::read(&path).map_err(|e| e.to_string()).and_then(|b| decode(&b)) {
                 Ok(d) => {
-                    let problem = (!d.running).then(|| "Ce n'est pas un entraînement de course à pied.".to_string());
+                    let problem = (!d.supported)
+                        .then(|| "Ce n'est ni de la course à pied, ni de la musculation.".to_string());
                     let name = if d.workout.name.is_empty() { fallback } else { d.workout.name.clone() };
-                    let workout = d.running.then(|| Workout { watch_file: Some(path.clone()), ..d.workout });
+                    let workout = d.supported.then(|| Workout { watch_file: Some(path.clone()), ..d.workout });
                     WatchWorkout { path, name, workout, lossy: d.lossy, problem }
                 }
                 Err(e) => WatchWorkout {
@@ -75,7 +78,8 @@ pub fn list(dir: &Path) -> Vec<WatchWorkout> {
 
 pub struct Decoded {
     pub workout: Workout,
-    pub running: bool,
+    /// Vrai si le sport est géré par l'application.
+    pub supported: bool,
     pub lossy: bool,
 }
 
@@ -113,7 +117,17 @@ pub fn decode(bytes: &[u8]) -> Result<Decoded, String> {
     let records = from_bytes_with_options(bytes, &options).map_err(|e| e.to_string())?;
     let header = records.iter().find(|r| r.kind() == MesgNum::Workout).ok_or("pas de message workout")?;
     let name = text(header, 8);
-    let running = field(header, 4) == Some(1.0);
+    let code = |number| field(header, number).map(|v| v as u8);
+    let sport = match (code(4), code(11)) {
+        (Some(SPORT_RUNNING), _) => Some(Sport::Running),
+        (Some(SPORT_TRAINING), Some(SUB_SPORT_STRENGTH)) => Some(Sport::Strength),
+        _ => None,
+    };
+    let titles: Vec<(Exercise, String)> = records
+        .iter()
+        .filter(|r| r.kind() == MesgNum::ExerciseTitle)
+        .filter_map(|r| Some((exercise(r, 0, 1)?, text(r, 2))))
+        .collect();
 
     let mut steps: Vec<&FitDataRecord> = records.iter().filter(|r| r.kind() == MesgNum::WorkoutStep).collect();
     steps.sort_by_key(|r| field(r, 254).map(|i| i as u32).unwrap_or(0));
@@ -139,12 +153,26 @@ pub fn decode(bytes: &[u8]) -> Result<Decoded, String> {
             lossy = true;
             continue;
         }
-        let (step, approx) = decode_step(rec, duration_type);
+        let (mut step, approx) = decode_step(rec, duration_type);
+        if let Some(e) = step.exercise {
+            if let Some((_, title)) = titles.iter().find(|(known, title)| *known == e && !title.is_empty()) {
+                step.name = title.clone();
+            }
+            // Le nom du catalogue est implicite.
+            if e.known_label() == Some(step.name.as_str()) {
+                step.name.clear();
+            }
+        }
         lossy |= approx;
         items.push((i, Node::Step(step)));
     }
-    let workout = Workout { name, nodes: items.into_iter().map(|(_, n)| n).collect(), watch_file: None };
-    Ok(Decoded { workout, running, lossy })
+    let workout = Workout { name, sport: sport.unwrap_or_default(), nodes: items.into_iter().map(|(_, n)| n).collect(), watch_file: None };
+    Ok(Decoded { workout, supported: sport.is_some(), lossy })
+}
+
+/// Exercice décrit par les champs « catégorie » et « nom », s'il est renseigné.
+fn exercise(rec: &FitDataRecord, category: u8, id: u8) -> Option<Exercise> {
+    Some(Exercise { category: field(rec, category)? as u16, id: field(rec, id)? as u16 })
 }
 
 fn decode_step(rec: &FitDataRecord, duration_type: u8) -> (Step, bool) {
@@ -153,6 +181,7 @@ fn decode_step(rec: &FitDataRecord, duration_type: u8) -> (Step, bool) {
         (0, Some(s)) => Duration::Time { seconds: s.round() as u32 },
         (1, Some(m)) => Duration::Distance { meters: m.round() as u32 },
         (5, _) => Duration::LapButton,
+        (29, Some(n)) => Duration::Reps { count: n as u32 },
         _ => {
             lossy = true;
             Duration::LapButton
@@ -197,6 +226,9 @@ fn decode_step(rec: &FitDataRecord, duration_type: u8) -> (Step, bool) {
     };
     let mut step = Step::new(intensity, duration, target);
     step.name = text(rec, 0);
+    step.exercise = exercise(rec, 10, 11);
+    // La charge (haltères…) n'est pas gérée.
+    lossy |= field(rec, 12).is_some_and(|kg| kg > 0.0);
     (step, lossy)
 }
 
@@ -214,7 +246,24 @@ mod tests {
     fn example_roundtrip() {
         let w = Workout::example();
         let d = roundtrip(&w);
-        assert!(d.running);
+        assert!(d.supported);
+        assert!(!d.lossy);
+        assert_eq!(d.workout, w);
+    }
+
+    #[test]
+    fn strength_roundtrip() {
+        let mut w = Workout::new_strength("Renfo");
+        for (e, ..) in crate::exercise::CATALOG {
+            w.nodes.push(Node::Step(Step::strength(*e, Duration::Time { seconds: 20 })));
+            w.nodes.push(Node::Step(Step::rest(15)));
+        }
+        // Exercice hors catalogue : son nom est conservé.
+        let mut other = Step::strength(Exercise { category: 5, id: 49 }, Duration::LapButton);
+        other.name = "Bicyclette".into();
+        w.nodes.push(Node::Step(other));
+        let d = roundtrip(&w);
+        assert!(d.supported);
         assert!(!d.lossy);
         assert_eq!(d.workout, w);
     }
@@ -226,6 +275,7 @@ mod tests {
         named.name = "souffle".into();
         let w = Workout {
             name: "Mix".into(),
+            sport: Sport::Running,
             nodes: vec![
                 step(Intensity::Warmup, Duration::Distance { meters: 2000 }, Target::HrZone { zone: 2 }),
                 Node::Repeat(Repeat {
@@ -254,6 +304,7 @@ mod tests {
     fn speed_becomes_pace() {
         let w = Workout {
             name: "v".into(),
+            sport: Sport::Running,
             nodes: vec![Node::Step(Step::new(Intensity::Active, Duration::Time { seconds: 60 }, Target::Speed { min: 12.0, max: 15.0 }))],
             watch_file: None,
         };

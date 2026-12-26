@@ -1,5 +1,6 @@
+use crate::exercise::{CATALOG, Exercise};
 use crate::fit;
-use crate::model::{Duration, Intensity, Node, Repeat, Step, Target, Workout};
+use crate::model::{Duration, Intensity, Node, Repeat, Sport, Step, Target, Workout};
 use crate::storage::{self, Library};
 use crate::update::{self, Release};
 use crate::watch::{self, WatchWorkout};
@@ -288,8 +289,15 @@ impl ParcoursApp {
     fn library_panel(&mut self, ui: &mut egui::Ui) {
         ui.heading("Entraînements");
         ui.horizontal(|ui| {
-            if ui.button("+ Nouveau").clicked() {
-                self.lib.workouts.push(Workout::new("Nouvel entraînement"));
+            let new = if ui.button("+ Course").on_hover_text("Nouvel entraînement de course à pied").clicked() {
+                Some(Workout::new("Nouvel entraînement"))
+            } else if ui.button("+ Muscu").on_hover_text("Nouvelle séance de musculation").clicked() {
+                Some(Workout::new_strength("Nouvelle séance"))
+            } else {
+                None
+            };
+            if let Some(w) = new {
+                self.lib.workouts.push(w);
                 self.selected = self.lib.workouts.len() - 1;
             }
             if ui.button("Dupliquer").clicked()
@@ -309,6 +317,9 @@ impl ParcoursApp {
                     let name = if w.name.is_empty() { "(sans nom)" } else { &w.name };
                     if ui.selectable_label(i == self.selected, name).clicked() {
                         self.selected = i;
+                    }
+                    if w.sport == Sport::Strength {
+                        ui.label(RichText::new("muscu").small().weak());
                     }
                     if w.watch_file.is_some() {
                         ui.label("⌚").on_hover_text("Remplacera sa version sur la montre à l'export");
@@ -363,7 +374,7 @@ impl eframe::App for ParcoursApp {
         egui::CentralPanel::default().show(ui, |ui| match self.lib.workouts.get_mut(self.selected) {
             Some(w) => workout_editor(ui, w),
             None => {
-                ui.label("Crée un entraînement avec « + Nouveau ».");
+                ui.label("Crée un entraînement avec « + Course » ou « + Muscu ».");
             }
         });
         self.delete_dialog(&ui.ctx().clone());
@@ -397,7 +408,7 @@ fn workout_editor(ui: &mut egui::Ui, w: &mut Workout) {
     }
     ui.separator();
     egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
-        nodes_editor(ui, &mut w.nodes);
+        nodes_editor(ui, &mut w.nodes, w.sport);
     });
 }
 
@@ -408,7 +419,7 @@ enum Action {
     Delete(usize),
 }
 
-fn nodes_editor(ui: &mut egui::Ui, nodes: &mut Vec<Node>) {
+fn nodes_editor(ui: &mut egui::Ui, nodes: &mut Vec<Node>, sport: Sport) {
     let mut action = None;
     let len = nodes.len();
     for (i, node) in nodes.iter_mut().enumerate() {
@@ -436,6 +447,7 @@ fn nodes_editor(ui: &mut egui::Ui, nodes: &mut Vec<Node>) {
                         }
                         ui.separator();
                         match node {
+                            Node::Step(step) if sport == Sport::Strength => strength_step_editor(ui, step),
                             Node::Step(step) => step_editor(ui, step),
                             Node::Repeat(r) => {
                                 ui.label(RichText::new("Répéter").strong());
@@ -444,7 +456,7 @@ fn nodes_editor(ui: &mut egui::Ui, nodes: &mut Vec<Node>) {
                         }
                     });
                     if let Node::Repeat(r) = node {
-                        ui.indent("enfants", |ui| nodes_editor(ui, &mut r.children));
+                        ui.indent("enfants", |ui| nodes_editor(ui, &mut r.children, sport));
                     }
                 });
         });
@@ -459,6 +471,18 @@ fn nodes_editor(ui: &mut egui::Ui, nodes: &mut Vec<Node>) {
         None => {}
     }
     ui.horizontal(|ui| {
+        if sport == Sport::Strength {
+            if ui.button("+ Exercice").clicked() {
+                nodes.push(Node::Step(Step::strength(Exercise::SQUAT, Duration::Reps { count: 12 })));
+            }
+            if ui.button("+ Repos").clicked() {
+                nodes.push(Node::Step(Step::rest(60)));
+            }
+            if ui.button("+ Séries").on_hover_text("Un exercice et son repos, répétés plusieurs fois").clicked() {
+                nodes.push(Node::Repeat(Repeat::strength_sets()));
+            }
+            return;
+        }
         if ui.button("+ Étape").clicked() {
             nodes.push(Node::Step(Step::new(Intensity::Active, Duration::Time { seconds: 300 }, Target::Open)));
         }
@@ -474,15 +498,70 @@ fn nodes_editor(ui: &mut egui::Ui, nodes: &mut Vec<Node>) {
     });
 }
 
-fn step_editor(ui: &mut egui::Ui, step: &mut Step) {
+fn intensity_editor(ui: &mut egui::Ui, step: &mut Step, sport: Sport) {
     ComboBox::from_id_salt("intensite")
-        .selected_text(RichText::new(step.intensity.label()).color(intensity_color(step.intensity)))
-        .width(130.0)
+        .selected_text(RichText::new(step.intensity.label(sport)).color(intensity_color(step.intensity)))
+        .width(110.0)
         .show_ui(ui, |ui| {
             for i in Intensity::ALL {
-                ui.selectable_value(&mut step.intensity, i, i.label());
+                ui.selectable_value(&mut step.intensity, i, i.label(sport));
             }
         });
+}
+
+fn strength_step_editor(ui: &mut egui::Ui, step: &mut Step) {
+    intensity_editor(ui, step, Sport::Strength);
+    let resting = matches!(step.intensity, Intensity::Rest | Intensity::Recovery);
+    if resting {
+        // Pas d'exercice ni de répétitions pendant le repos.
+        if step.exercise.take().is_some() {
+            step.name.clear();
+        }
+        if let Duration::Reps { .. } = step.duration {
+            step.duration = Duration::Time { seconds: 60 };
+        }
+    } else {
+        let selected = if step.exercise.is_some() { step.title() } else { "Sans exercice".into() };
+        let before = step.exercise;
+        ComboBox::from_id_salt("exercice").selected_text(selected).width(150.0).height(400.0).show_ui(ui, |ui| {
+            ui.selectable_value(&mut step.exercise, None, "Sans exercice");
+            for (exercise, label, description) in CATALOG {
+                ui.selectable_value(&mut step.exercise, Some(*exercise), *label).on_hover_text(*description);
+            }
+        });
+        if step.exercise != before {
+            // Le nom venait de l'ancien exercice.
+            step.name.clear();
+        }
+    }
+
+    let d = step.duration;
+    ComboBox::from_id_salt("duree").selected_text(d.label()).width(90.0).show_ui(ui, |ui| {
+        let seconds = match d { Duration::Time { seconds } => seconds, _ => 30 };
+        let count = match d { Duration::Reps { count } => count, _ => 12 };
+        for option in [Duration::Reps { count }, Duration::Time { seconds }, Duration::LapButton] {
+            if resting && matches!(option, Duration::Reps { .. }) {
+                continue;
+            }
+            ui.selectable_value(&mut step.duration, option, option.label());
+        }
+    });
+    match &mut step.duration {
+        Duration::Reps { count } => {
+            ui.add(DragValue::new(count).range(1..=999).speed(0.2).prefix("× "));
+        }
+        Duration::Time { seconds } => {
+            ui.add(DragValue::new(seconds).range(1..=3600).suffix(" s"));
+        }
+        Duration::Distance { meters } => {
+            ui.add(DragValue::new(meters).range(1..=100_000).suffix(" m"));
+        }
+        Duration::LapButton => {}
+    }
+}
+
+fn step_editor(ui: &mut egui::Ui, step: &mut Step) {
+    intensity_editor(ui, step, Sport::Running);
 
     // Durée
     let d = step.duration;
@@ -503,6 +582,9 @@ fn step_editor(ui: &mut egui::Ui, step: &mut Step) {
             ui.add(DragValue::new(meters).range(10..=100_000).speed(10).suffix(" m"));
         }
         Duration::LapButton => {}
+        Duration::Reps { count } => {
+            ui.add(DragValue::new(count).range(1..=999));
+        }
     }
     ui.separator();
 
@@ -580,6 +662,14 @@ fn intensity_color(i: Intensity) -> Color32 {
 
 fn summary_text(w: &Workout) -> String {
     let s = w.summary();
+    if w.sport == Sport::Strength {
+        return format!(
+            "Total estimé : {} · {} répétitions{}",
+            fmt_hms(s.seconds.round() as u32),
+            s.reps,
+            if s.incomplete { " (hors étapes non estimables)" } else { "" }
+        );
+    }
     format!(
         "Total estimé : {} · {:.2} km{}",
         fmt_hms(s.seconds.round() as u32),

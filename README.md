@@ -1,8 +1,8 @@
 # parcours
 
 Petit logiciel de bureau (Rust + egui) pour créer des entraînements de course à pied
-et les déposer directement sur une montre Garmin (testé avec une Instinct 2 Solar),
-sans passer par Garmin Connect.
+et de musculation au poids du corps, et les déposer directement sur une montre Garmin
+(testé avec une Instinct 2 Solar), sans passer par Garmin Connect.
 
 ![Aperçu](docs/apercu.png)
 
@@ -12,6 +12,7 @@ sans passer par Garmin Connect.
 - Durée : temps, distance ou bouton Lap.
 - Cible : libre, allure (min/km), vitesse (km/h), zone cardio ou plage de FC.
 - Répétitions (imbriquables) pour le fractionné.
+- Musculation : exercices au poids du corps, en répétitions ou au temps, avec séries et repos.
 - Estimation de la durée et de la distance totales.
 - Sauvegarde automatique de la bibliothèque (`<données utilisateur>/parcours/bibliotheque.json`).
 - Export au format FIT « workout ».
@@ -71,6 +72,7 @@ l'application macOS (Intel et Apple Silicon), et les attache à une Release GitH
 ## Structure
 
 - `src/model.rs` : modèle d'entraînement.
+- `src/exercise.rs` : exercices de musculation (codes du catalogue Garmin).
 - `src/fit.rs` : encodeur FIT minimal, calqué sur les fichiers de Garmin Connect
   (la montre ignore les autres).
 - `src/watch.rs` : lecture des entraînements présents sur la montre.
