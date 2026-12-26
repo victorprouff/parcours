@@ -7,13 +7,21 @@ use std::path::{Path, PathBuf};
 #[derive(Serialize, Deserialize)]
 pub struct Library {
     pub workouts: Vec<Workout>,
+    /// Modèles de l'utilisateur. Absents des anciennes bibliothèques : on part alors
+    /// des modèles d'origine (une liste vide, elle, est respectée).
+    #[serde(default = "default_templates")]
+    pub templates: Vec<Workout>,
     /// Dossier où déposer les .fit (normalement `<montre>/GARMIN/NewFiles`).
     pub export_dir: String,
 }
 
+fn default_templates() -> Vec<Workout> {
+    vec![Workout::trail_strength()]
+}
+
 impl Default for Library {
     fn default() -> Self {
-        Self { workouts: vec![Workout::example()], export_dir: String::new() }
+        Self { workouts: vec![Workout::example()], templates: default_templates(), export_dir: String::new() }
     }
 }
 
@@ -82,6 +90,14 @@ pub fn export(dir: &Path, file_name: &str, bytes: &[u8]) -> std::io::Result<Path
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn templates_default_only_when_missing() {
+        let old: Library = serde_json::from_str(r#"{"workouts":[],"export_dir":""}"#).unwrap();
+        assert_eq!(old.templates, vec![Workout::trail_strength()]);
+        let emptied: Library = serde_json::from_str(r#"{"workouts":[],"templates":[],"export_dir":""}"#).unwrap();
+        assert!(emptied.templates.is_empty());
+    }
 
     #[test]
     fn export_refuses_missing_volume() {

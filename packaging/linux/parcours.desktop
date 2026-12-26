@@ -2,10 +2,10 @@
 Type=Application
 Name=Parcours
 GenericName=Entraînements Garmin
-Comment=Créer des entraînements de course à pied et les déposer sur une montre Garmin
+Comment=Créer des entraînements de course à pied et de musculation, et les déposer sur une montre Garmin
 Exec=parcours
 Icon=parcours
 Terminal=false
 Categories=Utility;
-Keywords=garmin;course;running;entraînement;fit;
+Keywords=garmin;course;running;musculation;entraînement;fit;
 StartupWMClass=parcours

@@ -1,8 +1,9 @@
 //! Encodeur minimal de fichiers FIT « workout » (entraînements Garmin).
 //!
-//! Référence : FIT SDK (messages `file_id`, `workout`, `workout_step`).
+//! Référence : FIT SDK (messages `file_id`, `workout`, `workout_step`, `exercise_title`).
 
-use crate::model::{Duration, Intensity, Node, Step, Target, Workout};
+use crate::exercise::Exercise;
+use crate::model::{Duration, Intensity, Node, Sport, Step, Target, Workout};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 /// Secondes entre l'époque Unix et l'époque FIT (31/12/1989 00:00 UTC).
@@ -19,16 +20,20 @@ const MESG_FILE_ID: u16 = 0;
 const MESG_FILE_CREATOR: u16 = 49;
 const MESG_WORKOUT: u16 = 26;
 const MESG_WORKOUT_STEP: u16 = 27;
+const MESG_EXERCISE_TITLE: u16 = 264;
 
 const FILE_TYPE_WORKOUT: u8 = 5;
-const SPORT_RUNNING: u8 = 1;
+pub const SPORT_RUNNING: u8 = 1;
+pub const SPORT_TRAINING: u8 = 10;
 const SUB_SPORT_GENERIC: u8 = 0;
+pub const SUB_SPORT_STRENGTH: u8 = 20;
 const CAPABILITIES_TCX: u32 = 0x20;
 
 const DURATION_TIME: u8 = 0;
 const DURATION_DISTANCE: u8 = 1;
 const DURATION_OPEN: u8 = 5;
 const DURATION_REPEAT_UNTIL_STEPS_CMPLT: u8 = 6;
+const DURATION_REPS: u8 = 29;
 
 const TARGET_SPEED: u8 = 0;
 const TARGET_HEART_RATE: u8 = 1;
@@ -179,13 +184,15 @@ fn step_fields(index: u16, step: &FlatStep) -> Vec<(u8, Value)> {
     let mut f = vec![(254, Value::U16(index))];
     match step {
         FlatStep::Step(s) => {
-            if !s.name.trim().is_empty() {
-                f.push((0, Value::Str(s.name.clone(), NAME_SIZE)));
+            let title = s.title();
+            if !title.is_empty() {
+                f.push((0, Value::Str(title, NAME_SIZE)));
             }
             let (dur_type, dur_value) = match s.duration {
                 Duration::Time { seconds } => (DURATION_TIME, seconds * 1000),
                 Duration::Distance { meters } => (DURATION_DISTANCE, meters * 100),
                 Duration::LapButton => (DURATION_OPEN, U32_INVALID),
+                Duration::Reps { count } => (DURATION_REPS, count),
             };
             let (tgt_type, tgt_value, low, high) = match s.target {
                 Target::Open => (TARGET_OPEN, 0, U32_INVALID, U32_INVALID),
@@ -210,6 +217,9 @@ fn step_fields(index: u16, step: &FlatStep) -> Vec<(u8, Value)> {
                 (6, Value::U32(high)),
                 (7, Value::Enum(intensity_code(s.intensity))),
             ]);
+            if let Some(e) = s.exercise {
+                f.extend([(10, Value::U16(e.category)), (11, Value::U16(e.id))]);
+            }
         }
         FlatStep::Repeat { from, times } => {
             f.extend([
@@ -222,12 +232,32 @@ fn step_fields(index: u16, step: &FlatStep) -> Vec<(u8, Value)> {
     f
 }
 
+/// Nom à afficher pour chaque exercice utilisé. La montre n'accepte qu'un nom par
+/// exercice : le premier rencontré l'emporte.
+fn exercise_titles(steps: &[FlatStep]) -> Vec<(Exercise, String)> {
+    let mut titles: Vec<(Exercise, String)> = Vec::new();
+    for step in steps {
+        if let FlatStep::Step(s) = step
+            && let Some(e) = s.exercise
+            && titles.iter().all(|(known, _)| *known != e)
+        {
+            titles.push((e, s.title()));
+        }
+    }
+    titles
+}
+
 pub fn encode_workout(workout: &Workout, created: SystemTime) -> Vec<u8> {
     let unix = created.duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
     let fit_time = unix.saturating_sub(FIT_EPOCH_OFFSET) as u32;
 
     let mut steps = Vec::new();
     flatten(&workout.nodes, &mut steps);
+
+    let (sport, sub_sport) = match workout.sport {
+        Sport::Running => (SPORT_RUNNING, SUB_SPORT_GENERIC),
+        Sport::Strength => (SPORT_TRAINING, SUB_SPORT_STRENGTH),
+    };
 
     let mut w = FitWriter::default();
     w.message(
@@ -244,8 +274,8 @@ pub fn encode_workout(workout: &Workout, created: SystemTime) -> Vec<u8> {
     w.message(
         MESG_WORKOUT,
         &[
-            (4, Value::Enum(SPORT_RUNNING)),
-            (11, Value::Enum(SUB_SPORT_GENERIC)),
+            (4, Value::Enum(sport)),
+            (11, Value::Enum(sub_sport)),
             (5, Value::U32z(CAPABILITIES_TCX)),
             (6, Value::U16(steps.len() as u16)),
             (8, Value::Str(workout.name.clone(), NAME_SIZE)),
@@ -254,6 +284,19 @@ pub fn encode_workout(workout: &Workout, created: SystemTime) -> Vec<u8> {
     );
     for (i, step) in steps.iter().enumerate() {
         w.message(MESG_WORKOUT_STEP, &step_fields(i as u16, step));
+    }
+    // Table des noms d'exercices, après les étapes : sans elle, certaines montres
+    // n'affichent que « Go ».
+    for (i, (e, title)) in exercise_titles(&steps).into_iter().enumerate() {
+        w.message(
+            MESG_EXERCISE_TITLE,
+            &[
+                (254, Value::U16(i as u16)),
+                (0, Value::U16(e.category)),
+                (1, Value::U16(e.id)),
+                (2, Value::Str(title, NAME_SIZE)),
+            ],
+        );
     }
     w.finish()
 }
@@ -321,10 +364,33 @@ mod tests {
     }
 
     #[test]
+    fn strength_file() {
+        let mut w = Workout::new_strength("Muscu");
+        w.nodes.push(Node::Step(Step::strength(Exercise::SQUAT, Duration::Reps { count: 5 })));
+        let records = fitparser::from_bytes(&encode_workout(&w, SystemTime::now())).expect("FIT valide");
+
+        let workout = records.iter().find(|r| r.kind() == MesgNum::Workout).unwrap();
+        assert_eq!(field(workout, "sport"), V::String("training".into()));
+        assert_eq!(field(workout, "sub_sport"), V::String("strength_training".into()));
+
+        let squat = records.iter().find(|r| r.kind() == MesgNum::WorkoutStep).unwrap();
+        assert_eq!(field(squat, "duration_type"), V::String("reps".into()));
+        assert_eq!(field(squat, "duration_reps"), V::UInt32(12));
+        assert_eq!(field(squat, "exercise_category"), V::String("squat".into()));
+
+        // Un seul nom pour les deux étapes de squats, placé après les étapes.
+        let titles: Vec<_> = records.iter().filter(|r| r.kind() == MesgNum::ExerciseTitle).collect();
+        assert_eq!(titles.len(), 1);
+        assert_eq!(field(titles[0], "wkt_step_name"), V::String("Squats".into()));
+        assert_eq!(records.last().unwrap().kind(), MesgNum::ExerciseTitle);
+    }
+
+    #[test]
     fn nested_repeats_indices() {
         let s = |i| Node::Step(Step::new(i, Duration::LapButton, Target::Open));
         let w = Workout {
             name: "x".into(),
+            sport: Sport::Running,
             nodes: vec![
                 s(Intensity::Warmup),
                 Node::Repeat(Repeat {
