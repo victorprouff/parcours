@@ -35,10 +35,26 @@ pub const CATALOG: &[(Exercise, &str, &str)] = &[
     (ex(22, 33), "Pompes sur les genoux", "Des pompes plus faciles, genoux au sol"),
     (ex(29, 0), "Burpees", "Squat, planche, retour en squat, puis saut"),
     (ex(2, 12), "Jumping jacks", "Sauter en écartant bras et jambes"),
+    // Pas d'équivalent exact chez Garmin : code de « lateral leap and hop », le plus proche.
+    (ex(20, 17), "Sauts dynamiques", "Foulées bondissantes : de grands bonds en avant, d'une jambe sur l'autre"),
+    (Exercise::JOG, "Jog", "Course lente, en aisance"),
 ];
 
 impl Exercise {
     pub const SQUAT: Exercise = ex(28, 61);
+    pub const JOG: Exercise = ex(32, 2);
+
+    /// Les huit exercices de renforcement du programme trail, dans l'ordre.
+    pub const TRAIL_CIRCUIT: [Exercise; 8] = [
+        ex(28, 20), // chaise
+        ex(2, 12),  // jumping jacks
+        ex(19, 34), // mountain climbers
+        ex(19, 43), // planche
+        Exercise::SQUAT,
+        ex(29, 0),  // burpees
+        ex(17, 32), // fentes
+        ex(20, 17), // sauts dynamiques
+    ];
 
     /// Nom français, si l'exercice est au catalogue.
     pub fn known_label(self) -> Option<&'static str> {
@@ -63,5 +79,6 @@ mod tests {
             assert!(label.len() < 32, "{label} trop long");
             assert!(CATALOG[..i].iter().all(|(o, l, _)| o != e && l != label), "{label} en double");
         }
+        assert!(Exercise::TRAIL_CIRCUIT.iter().all(|e| e.known_label().is_some()));
     }
 }

@@ -13,6 +13,8 @@ et de musculation au poids du corps, et les déposer directement sur une montre 
 - Cible : libre, allure (min/km), vitesse (km/h), zone cardio ou plage de FC.
 - Répétitions (imbriquables) pour le fractionné.
 - Musculation : exercices au poids du corps, en répétitions ou au temps, avec séries et repos.
+- Modèles : enregistre un entraînement comme modèle pour le recréer en un clic
+  (un modèle « Renforcement » est fourni).
 - Estimation de la durée et de la distance totales.
 - Sauvegarde automatique de la bibliothèque (`<données utilisateur>/parcours/bibliotheque.json`).
 - Export au format FIT « workout ».

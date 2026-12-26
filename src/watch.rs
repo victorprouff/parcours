@@ -269,6 +269,14 @@ mod tests {
     }
 
     #[test]
+    fn trail_strength_roundtrip() {
+        let w = Workout::trail_strength();
+        let d = roundtrip(&w);
+        assert!(!d.lossy);
+        assert_eq!(d.workout, w);
+    }
+
+    #[test]
     fn nested_and_all_targets() {
         let step = |i, d, t| Node::Step(Step::new(i, d, t));
         let mut named = Step::new(Intensity::Rest, Duration::LapButton, Target::HrRange { low: 140, high: 155 });

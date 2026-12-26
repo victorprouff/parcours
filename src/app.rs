@@ -21,6 +21,8 @@ enum Deletion {
     Library(usize),
     /// Index dans `watch.workouts`.
     Watch(usize),
+    /// Index dans les modèles.
+    Template(usize),
 }
 
 pub struct ParcoursApp {
@@ -32,6 +34,8 @@ pub struct ParcoursApp {
     /// `None` si la montre n'est pas branchée (ou le dossier d'export pas réglé).
     watch: Option<WatchState>,
     confirm_delete: Option<Deletion>,
+    /// Modèle à enregistrer à la place de celui de même nom, en attente de confirmation.
+    confirm_replace: Option<Workout>,
     /// Réponse de la vérification de mise à jour, tant qu'elle n'est pas arrivée.
     update_rx: Option<std::sync::mpsc::Receiver<Release>>,
     /// Nouvelle version disponible (le bandeau disparaît si on le ferme).
@@ -50,6 +54,7 @@ impl ParcoursApp {
             dirty_since: None,
             watch: None,
             confirm_delete: None,
+            confirm_replace: None,
             update_rx: Some(update::check_in_background(ctx.clone())),
             update: None,
         };
@@ -229,6 +234,85 @@ impl ParcoursApp {
         }
     }
 
+    /// Enregistre l'entraînement sélectionné comme modèle.
+    fn save_as_template(&mut self) {
+        let Some(w) = self.lib.workouts.get(self.selected) else { return };
+        let name = w.name.trim().to_string();
+        if name.is_empty() {
+            self.status = "Donne d'abord un nom à l'entraînement : ce sera celui du modèle.".into();
+            return;
+        }
+        let template = Workout { name, watch_file: None, ..w.clone() };
+        match self.lib.templates.iter().find(|t| t.name == template.name) {
+            Some(same) if *same == template => {
+                self.status = format!("Le modèle « {} » est déjà à jour.", template.name);
+            }
+            Some(_) => self.confirm_replace = Some(template),
+            None => {
+                self.status = format!("Modèle « {} » enregistré.", template.name);
+                self.lib.templates.push(template);
+            }
+        }
+    }
+
+    fn replace_dialog(&mut self, ctx: &egui::Context) {
+        let Some(template) = &self.confirm_replace else { return };
+        let mut confirmed = false;
+        let mut cancelled = false;
+        let modal = egui::Modal::new(egui::Id::unique("confirmer_remplacement")).show(ctx, |ui| {
+            ui.heading("Remplacer le modèle ?");
+            ui.label(format!("Un modèle « {} » existe déjà.", template.name));
+            ui.label("Pour garder les deux, annule et change le nom de l'entraînement.");
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                confirmed = ui.button(RichText::new("Remplacer").strong()).clicked();
+                cancelled = ui.button("Annuler").clicked();
+            });
+        });
+        if confirmed {
+            if let Some(template) = self.confirm_replace.take()
+                && let Some(old) = self.lib.templates.iter_mut().find(|t| t.name == template.name)
+            {
+                self.status = format!("Modèle « {} » remplacé.", template.name);
+                *old = template;
+            }
+        } else if cancelled || modal.should_close() {
+            self.confirm_replace = None;
+        }
+    }
+
+    fn templates_menu(&mut self, ui: &mut egui::Ui) {
+        if self.lib.templates.is_empty() {
+            ui.label("Aucun modèle. Ouvre un entraînement,\npuis « Enregistrer comme modèle ».");
+            return;
+        }
+        let mut chosen = None;
+        egui::ScrollArea::vertical().max_height(400.0).show(ui, |ui| {
+            for (i, t) in self.lib.templates.iter().enumerate() {
+                ui.horizontal(|ui| {
+                    if ui.small_button("🗑").on_hover_text("Supprimer ce modèle").clicked() {
+                        self.confirm_delete = Some(Deletion::Template(i));
+                    }
+                    if ui.button(&t.name).on_hover_text(summary_text(t)).clicked() {
+                        chosen = Some(t.clone());
+                    }
+                    if t.sport == Sport::Strength {
+                        ui.label(RichText::new("muscu").small().weak());
+                    }
+                });
+            }
+        });
+        if let Some(w) = chosen {
+            self.add_workout(w);
+        }
+    }
+
+    /// Ajoute un entraînement à la bibliothèque et l'ouvre.
+    fn add_workout(&mut self, w: Workout) {
+        self.lib.workouts.push(w);
+        self.selected = self.lib.workouts.len() - 1;
+    }
+
     fn delete_dialog(&mut self, ctx: &egui::Context) {
         let Some(deletion) = self.confirm_delete else { return };
         let target = match deletion {
@@ -239,6 +323,12 @@ impl ParcoursApp {
                     text.push_str("\nSa version sur la montre est conservée.");
                 }
                 ("Supprimer de la bibliothèque ?", text)
+            }),
+            Deletion::Template(i) => self.lib.templates.get(i).map(|t| {
+                (
+                    "Supprimer le modèle ?",
+                    format!("« {} » sera retiré des modèles. Les entraînements déjà créés sont conservés.", t.name),
+                )
             }),
             Deletion::Watch(i) => self.watch.as_ref().and_then(|s| s.workouts.get(i)).map(|w| {
                 ("Supprimer de la montre ?", format!("« {} » sera effacé définitivement de la montre.", w.name))
@@ -268,6 +358,11 @@ impl ParcoursApp {
             match deletion {
                 Deletion::Library(i) => self.delete_from_library(i),
                 Deletion::Watch(i) => self.delete_from_watch(i),
+                Deletion::Template(i) => {
+                    if i < self.lib.templates.len() {
+                        self.lib.templates.remove(i);
+                    }
+                }
             }
         } else if cancelled || modal.should_close() {
             self.confirm_delete = None;
@@ -289,22 +384,19 @@ impl ParcoursApp {
     fn library_panel(&mut self, ui: &mut egui::Ui) {
         ui.heading("Entraînements");
         ui.horizontal(|ui| {
-            let new = if ui.button("+ Course").on_hover_text("Nouvel entraînement de course à pied").clicked() {
-                Some(Workout::new("Nouvel entraînement"))
-            } else if ui.button("+ Muscu").on_hover_text("Nouvelle séance de musculation").clicked() {
-                Some(Workout::new_strength("Nouvelle séance"))
-            } else {
-                None
-            };
-            if let Some(w) = new {
-                self.lib.workouts.push(w);
-                self.selected = self.lib.workouts.len() - 1;
+            if ui.button("+ Course").on_hover_text("Nouvel entraînement de course à pied").clicked() {
+                self.add_workout(Workout::new("Nouvel entraînement"));
             }
+            if ui.button("+ Muscu").on_hover_text("Nouvelle séance de musculation").clicked() {
+                self.add_workout(Workout::new_strength("Nouvelle séance"));
+            }
+        });
+        ui.horizontal(|ui| {
+            ui.menu_button("Modèles ⏷", |ui| self.templates_menu(ui));
             if ui.button("Dupliquer").clicked()
                 && let Some(w) = self.lib.workouts.get(self.selected).cloned()
             {
-                self.lib.workouts.push(Workout { name: format!("{} (copie)", w.name), watch_file: None, ..w });
-                self.selected = self.lib.workouts.len() - 1;
+                self.add_workout(Workout { name: format!("{} (copie)", w.name), watch_file: None, ..w });
             }
         });
         ui.separator();
@@ -361,8 +453,8 @@ impl ParcoursApp {
     }
 }
 
-impl eframe::App for ParcoursApp {
-    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+impl ParcoursApp {
+    fn panels(&mut self, ui: &mut egui::Ui) {
         self.update_banner(ui);
         egui::Panel::bottom("export").show(ui, |ui| {
             ui.add_space(4.0);
@@ -371,13 +463,24 @@ impl eframe::App for ParcoursApp {
         });
         egui::Panel::left("bibliotheque").default_size(220.0).show(ui, |ui| self.library_panel(ui));
         egui::Panel::right("montre").default_size(240.0).show(ui, |ui| self.watch_panel(ui));
+        let mut save_template = false;
         egui::CentralPanel::default().show(ui, |ui| match self.lib.workouts.get_mut(self.selected) {
-            Some(w) => workout_editor(ui, w),
+            Some(w) => save_template = workout_editor(ui, w),
             None => {
-                ui.label("Crée un entraînement avec « + Course » ou « + Muscu ».");
+                ui.label("Crée un entraînement avec « + Course », « + Muscu » ou un modèle.");
             }
         });
+        if save_template {
+            self.save_as_template();
+        }
+        self.replace_dialog(&ui.ctx().clone());
         self.delete_dialog(&ui.ctx().clone());
+    }
+}
+
+impl eframe::App for ParcoursApp {
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        self.panels(ui);
         let now = ui.input(|i| i.time);
         self.autosave(now);
         if self.dirty_since.is_some() {
@@ -389,10 +492,16 @@ impl eframe::App for ParcoursApp {
 // ---------------------------------------------------------------------------
 // Éditeur
 
-fn workout_editor(ui: &mut egui::Ui, w: &mut Workout) {
+/// Renvoie vrai si l'utilisateur demande à enregistrer l'entraînement comme modèle.
+fn workout_editor(ui: &mut egui::Ui, w: &mut Workout) -> bool {
+    let mut save_template = false;
     ui.horizontal(|ui| {
         ui.label("Nom :");
         ui.add(egui::TextEdit::singleline(&mut w.name).desired_width(300.0));
+        save_template = ui
+            .button("Enregistrer comme modèle")
+            .on_hover_text("Pour recréer cet entraînement depuis le menu « Modèles »")
+            .clicked();
     });
     ui.label(summary_text(w));
     let mut unlink = false;
@@ -410,6 +519,7 @@ fn workout_editor(ui: &mut egui::Ui, w: &mut Workout) {
     egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
         nodes_editor(ui, &mut w.nodes, w.sport);
     });
+    save_template
 }
 
 enum Action {
@@ -664,9 +774,9 @@ fn summary_text(w: &Workout) -> String {
     let s = w.summary();
     if w.sport == Sport::Strength {
         return format!(
-            "Total estimé : {} · {} répétitions{}",
+            "Total estimé : {}{}{}",
             fmt_hms(s.seconds.round() as u32),
-            s.reps,
+            if s.reps > 0 { format!(" · {} répétitions", s.reps) } else { String::new() },
             if s.incomplete { " (hors étapes non estimables)" } else { "" }
         );
     }
@@ -681,4 +791,117 @@ fn summary_text(w: &Workout) -> String {
 fn fmt_hms(secs: u32) -> String {
     let (h, m, s) = (secs / 3600, secs / 60 % 60, secs % 60);
     if h > 0 { format!("{h}h{m:02}") } else { format!("{m}min{s:02}") }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Application sans fenêtre, pilotée par des clics simulés sur les textes affichés.
+    struct Robot {
+        ctx: egui::Context,
+        app: ParcoursApp,
+        time: f64,
+    }
+
+    impl Robot {
+        fn new(workouts: Vec<Workout>, templates: Vec<Workout>) -> Self {
+            let app = ParcoursApp {
+                lib: Library { workouts, templates, export_dir: String::new() },
+                selected: 0,
+                status: String::new(),
+                saved_json: String::new(),
+                dirty_since: None,
+                watch: None,
+                confirm_delete: None,
+                confirm_replace: None,
+                update_rx: None,
+                update: None,
+            };
+            Self { ctx: egui::Context::default(), app, time: 0.0 }
+        }
+
+        /// Affiche une image et renvoie les textes visibles avec leur position.
+        /// La sauvegarde automatique n'est pas appelée : rien n'est écrit sur le disque.
+        fn frame(&mut self, events: Vec<egui::Event>) -> Vec<(String, egui::Pos2)> {
+            self.time += 0.1;
+            let input = egui::RawInput {
+                time: Some(self.time),
+                events,
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1180.0, 700.0))),
+                ..Default::default()
+            };
+            let app = &mut self.app;
+            let mut out = self.ctx.run_ui(input, |ui| app.panels(ui));
+            out.textures_delta.clear();
+            out.shapes
+                .iter()
+                .filter_map(|s| match &s.shape {
+                    egui::Shape::Text(t) => Some((t.galley.text().to_string(), t.visual_bounding_rect().center())),
+                    _ => None,
+                })
+                .collect()
+        }
+
+        /// Clique sur le dernier texte égal à `label` (le plus au premier plan).
+        fn click(&mut self, label: &str) {
+            self.frame(vec![]);
+            self.frame(vec![]);
+            let texts = self.frame(vec![]);
+            let pos = texts.iter().rev().find(|(s, _)| s == label).unwrap_or_else(|| panic!("« {label} » absent : {texts:?}")).1;
+            let button = |pressed| egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: Default::default(),
+            };
+            self.frame(vec![egui::Event::PointerMoved(pos)]);
+            self.frame(vec![button(true)]);
+            self.frame(vec![button(false)]);
+        }
+    }
+
+    #[test]
+    fn templates_life_cycle() {
+        let mut r = Robot::new(vec![Workout::example()], vec![]);
+        let name = Workout::example().name;
+
+        r.click("Enregistrer comme modèle");
+        assert_eq!(r.app.lib.templates, vec![Workout::example()]);
+
+        // Le modèle crée un entraînement indépendant.
+        r.click("Modèles ⏷");
+        r.click(&name);
+        assert_eq!(r.app.lib.workouts.len(), 2);
+        assert_eq!(r.app.selected, 1);
+        r.app.lib.workouts[1].nodes.pop();
+        assert_eq!(r.app.lib.templates, vec![Workout::example()]);
+
+        // Même nom, contenu différent : confirmation.
+        r.click("Enregistrer comme modèle");
+        r.click("Annuler");
+        assert_eq!(r.app.lib.templates, vec![Workout::example()]);
+        r.click("Enregistrer comme modèle");
+        r.click("Remplacer");
+        assert_eq!(r.app.lib.templates, vec![r.app.lib.workouts[1].clone()]);
+
+        // Suppression confirmée ; les entraînements restent.
+        r.click("Modèles ⏷");
+        r.click("🗑");
+        r.click("Supprimer");
+        assert!(r.app.lib.templates.is_empty());
+        assert_eq!(r.app.lib.workouts.len(), 2);
+    }
+
+    #[test]
+    fn template_drops_watch_link_and_needs_a_name() {
+        let mut w = Workout { watch_file: Some("/montre/a.fit".into()), ..Workout::example() };
+        w.name = " ".into();
+        let mut r = Robot::new(vec![w], vec![]);
+        r.app.save_as_template();
+        assert!(r.app.lib.templates.is_empty());
+        r.app.lib.workouts[0].name = "Seuil".into();
+        r.app.save_as_template();
+        assert_eq!(r.app.lib.templates[0].watch_file, None);
+    }
 }

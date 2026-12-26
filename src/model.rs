@@ -179,6 +179,21 @@ impl Workout {
         Self { sport: Sport::Strength, nodes: vec![Node::Repeat(Repeat::strength_sets())], ..Self::new(name) }
     }
 
+    /// Séance type d'une préparation trail : deux tours de 5 min de jog puis huit
+    /// exercices, chacun 30 s d'effort et 30 s de repos.
+    pub fn trail_strength() -> Self {
+        let mut children = vec![Node::Step(Step::strength(Exercise::JOG, Duration::Time { seconds: 5 * 60 }))];
+        for exercise in Exercise::TRAIL_CIRCUIT {
+            children.push(Node::Step(Step::strength(exercise, Duration::Time { seconds: 30 })));
+            children.push(Node::Step(Step::rest(30)));
+        }
+        Self {
+            sport: Sport::Strength,
+            nodes: vec![Node::Repeat(Repeat { times: 2, children })],
+            ..Self::new("Renforcement")
+        }
+    }
+
     pub fn example() -> Self {
         Self {
             name: "Fractionné 10x400".into(),
@@ -276,6 +291,12 @@ mod tests {
         let w: Workout = serde_json::from_str(json).unwrap();
         assert_eq!(w.sport, Sport::Running);
         assert_eq!(w.nodes.len(), 1);
+    }
+
+    #[test]
+    fn trail_strength_lasts_26_minutes() {
+        let s = Workout::trail_strength().summary();
+        assert_eq!(s, Summary { seconds: 26.0 * 60.0, meters: 0.0, reps: 0, incomplete: false });
     }
 
     #[test]
