@@ -3,6 +3,7 @@
 mod app;
 mod exercise;
 mod fit;
+mod history;
 mod model;
 mod storage;
 mod update;
