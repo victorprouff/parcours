@@ -732,8 +732,8 @@ fn move_node(nodes: &mut Vec<Node>, from: &[usize], list: &[usize], mut index: u
     }
 }
 
-/// Montre où l'élément glissé va tomber, et le déplace quand on le lâche. Le lâcher en
-/// dehors de l'éditeur, ou appuyer sur Échap, annule. Renvoie vrai si on l'a lâché.
+/// Montre où l'élément glissé va tomber, et le déplace quand on le lâche. Le lâcher sur
+/// un autre panneau, ou appuyer sur Échap, annule. Renvoie vrai si on l'a lâché.
 fn drop_dragged_node(ui: &mut egui::Ui, nodes: &mut Vec<Node>, lists: &[ListArea]) -> bool {
     let Some(dragged) = egui::DragAndDrop::payload::<DraggedNode>(ui.ctx()) else { return false };
     let from = &dragged.0;
@@ -751,6 +751,8 @@ fn drop_dragged_node(ui: &mut egui::Ui, nodes: &mut Vec<Node>, lists: &[ListArea
         );
         ui.ctx().request_repaint();
     }
+    // Au-dessus de la liste, on vise son début : la première place est sinon trop étroite.
+    let pos = egui::pos2(pos.x, pos.y.max(view.top()));
     if !view.contains(pos) {
         return false;
     }
@@ -766,7 +768,10 @@ fn drop_dragged_node(ui: &mut egui::Ui, nodes: &mut Vec<Node>, lists: &[ListArea
     };
     let index = list.index_at(pos.y);
     let color = ui.visuals().selection.bg_fill;
-    ui.painter().hline(list.rect.x_range(), list.line_y(index), egui::Stroke::new(3.0, color));
+    // Tout en haut, le trait tomberait juste au-dessus de la zone visible.
+    const WIDTH: f32 = 3.0;
+    let y = list.line_y(index).max(view.top() + WIDTH / 2.0);
+    ui.painter().hline(list.rect.x_range(), y, egui::Stroke::new(WIDTH, color));
     let released = ui.input(|i| i.pointer.any_released());
     if released {
         egui::DragAndDrop::clear_payload(ui.ctx());
@@ -1352,6 +1357,13 @@ mod tests {
         let h2 = r.handles();
         r.drag(1, h2[6] + egui::vec2(0.0, 28.0), vec![]);
         assert_eq!(r.outline(), "e [b c] d [a]");
+
+        // À la première place, même en visant au-dessus de la liste.
+        for dy in [-8.0, -25.0, -60.0] {
+            let mut r = robot();
+            r.drag(4, h[0] + egui::vec2(0.0, dy), vec![]);
+            assert_eq!(r.outline(), "d a [b c] [e]", "{dy}");
+        }
 
         // Une répétition entière.
         let mut r = robot();
