@@ -14,6 +14,7 @@ et de musculation au poids du corps, et les déposer directement sur une montre 
 - Répétitions (imbriquables) pour le fractionné.
 - Glisser-déposer (poignée ☰) pour réordonner les étapes, les mettre dans une répétition ou les en sortir.
 - Sélection multiple (cases à cocher) pour dupliquer ou supprimer plusieurs étapes d'un coup.
+- Annuler / rétablir dans l'éditeur : Ctrl+Z et Ctrl+Maj+Z ou Ctrl+Y (Cmd sur macOS).
 - Musculation : exercices au poids du corps, en répétitions ou au temps, avec séries et repos.
 - Modèles : enregistre un entraînement comme modèle pour le recréer en un clic
   (un modèle « Renforcement » est fourni).
@@ -83,6 +84,7 @@ l'application macOS (Intel et Apple Silicon), et les attache à une Release GitH
   (la montre ignore les autres).
 - `src/watch.rs` : lecture des entraînements présents sur la montre.
 - `src/storage.rs` : sauvegarde JSON, détection de la montre, export.
+- `src/history.rs` : historique d'annulation de l'éditeur.
 - `src/app.rs` : interface.
 - `packaging/` : installation Linux et paquet macOS ; `assets/` : icône.
 - `examples/dump.rs` : affiche le contenu d'un fichier `.fit` (`cargo run --example dump -- fichier.fit`).

@@ -1,5 +1,6 @@
 use crate::exercise::{CATALOG, Exercise};
 use crate::fit;
+use crate::history::{Gesture, History};
 use crate::model::{Duration, Intensity, Node, Repeat, Sport, Step, Target, Workout};
 use crate::storage::{self, Library};
 use crate::update::{self, Release};
@@ -36,7 +37,9 @@ pub struct ParcoursApp {
     watch: Option<WatchState>,
     /// Étapes et répétitions cochées dans l'éditeur.
     selection: Selection,
-    /// Entraînement auquel s'applique `selection` : son index et la taille de la
+    /// Annulation dans l'éditeur, pour l'entraînement ouvert.
+    history: History<egui::Id>,
+    /// Entraînement auquel s'appliquent `selection` et `history` : son index et la taille de la
     /// bibliothèque, car une suppression décale les index.
     selection_key: (usize, usize),
     confirm_delete: Option<Deletion>,
@@ -60,6 +63,7 @@ impl ParcoursApp {
             dirty_since: None,
             watch: None,
             selection: Selection::new(),
+            history: History::new(),
             selection_key: (0, 0),
             confirm_delete: None,
             confirm_replace: None,
@@ -109,7 +113,11 @@ impl ParcoursApp {
             Ok(p) => {
                 let mut msg = format!("Exporté : {}. Débranche la montre pour qu'elle l'importe.", p.display());
                 // Modification d'un entraînement de la montre : on retire l'ancienne version.
-                if let Some(old) = w.watch_file.take().filter(|old| old.is_file()) {
+                let old = w.watch_file.take();
+                if let Some(old) = &old {
+                    self.history.forget_watch_file(old);
+                }
+                if let Some(old) = old.filter(|old| old.is_file()) {
                     match std::fs::remove_file(&old) {
                         Ok(()) => msg.push_str(" L'ancienne version a été retirée de la montre."),
                         Err(e) => msg.push_str(&format!(" Impossible de retirer l'ancienne version : {e}")),
@@ -142,6 +150,7 @@ impl ParcoursApp {
         let (path, name) = (item.path.clone(), item.name.clone());
         self.status = match std::fs::remove_file(&path) {
             Ok(()) => {
+                self.history.forget_watch_file(&path);
                 for w in &mut self.lib.workouts {
                     if w.watch_file.as_deref() == Some(path.as_path()) {
                         w.watch_file = None;
@@ -432,7 +441,7 @@ impl ParcoursApp {
     fn export_bar(&mut self, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
             ui.label("Dossier d'export :");
-            ui.add(egui::TextEdit::singleline(&mut self.lib.export_dir).desired_width(320.0).hint_text("…/GARMIN/NewFiles"));
+            ui.add(egui::TextEdit::singleline(&mut self.lib.export_dir).id(export_dir_id()).desired_width(320.0).hint_text("…/GARMIN/NewFiles"));
             if ui.button("Détecter la montre").clicked() {
                 match storage::detect_watch() {
                     Some(p) => {
@@ -461,7 +470,44 @@ impl ParcoursApp {
     }
 }
 
+/// Champ du dossier d'export, qui garde sa propre annulation.
+fn export_dir_id() -> egui::Id {
+    egui::Id::unique("dossier_export")
+}
+
 impl ParcoursApp {
+    /// Tient l'historique à jour et répond à Ctrl+Z, Ctrl+Maj+Z et Ctrl+Y (Cmd sur macOS).
+    /// À appeler avant l'éditeur, dont les champs de texte prendraient sinon ces touches.
+    fn undo_redo(&mut self, ctx: &egui::Context) {
+        let Some(w) = self.lib.workouts.get_mut(self.selected) else { return };
+        let focused = ctx.memory(|m| m.focused()).filter(|_| ctx.text_edit_focused());
+        let (now, down, started) = ctx.input(|i| (i.time, i.pointer.any_down(), i.pointer.any_pressed()));
+        let gesture = match focused {
+            _ if down || started => Gesture::Pointer { started },
+            Some(id) => Gesture::Typing(id),
+            None => Gesture::None,
+        };
+        self.history.track(w, now, gesture);
+
+        let dialog = self.confirm_delete.is_some() || self.confirm_replace.is_some();
+        if dialog || focused == Some(export_dir_id()) {
+            return;
+        }
+        use egui::{Key, Modifiers};
+        // Avec Maj d'abord : `consume_key` ignore les Maj en trop.
+        let (redo, undo) = ctx.input_mut(|i| {
+            let redo = i.consume_key(Modifiers::COMMAND | Modifiers::SHIFT, Key::Z) | i.consume_key(Modifiers::COMMAND, Key::Y);
+            (redo, i.consume_key(Modifiers::COMMAND, Key::Z))
+        });
+        // Pas au milieu d'un glissement, qui continuerait sur un autre état.
+        if down {
+            return;
+        }
+        if (undo && self.history.undo(w)) || (redo && self.history.redo(w)) {
+            self.selection.clear();
+        }
+    }
+
     fn panels(&mut self, ui: &mut egui::Ui) {
         self.update_banner(ui);
         egui::Panel::bottom("export").show(ui, |ui| {
@@ -475,7 +521,9 @@ impl ParcoursApp {
         if self.selection_key != key {
             self.selection_key = key;
             self.selection.clear();
+            self.history = History::new();
         }
+        self.undo_redo(ui.ctx());
         let mut save_template = false;
         egui::CentralPanel::default().show(ui, |ui| match self.lib.workouts.get_mut(self.selected) {
             Some(w) => save_template = workout_editor(ui, w, &mut self.selection),
@@ -1059,6 +1107,7 @@ mod tests {
                 dirty_since: None,
                 watch: None,
                 selection: Selection::new(),
+                history: History::new(),
                 selection_key: (0, 0),
                 confirm_delete: None,
                 confirm_replace: None,
@@ -1348,6 +1397,164 @@ mod tests {
             modifiers: Default::default(),
         }]);
         assert!(r.outline().ends_with("39 0"), "{}", r.outline());
+    }
+
+    impl Robot {
+        fn shortcut(&mut self, key: egui::Key, modifiers: egui::Modifiers) {
+            self.frame(vec![egui::Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers }]);
+            self.frame(vec![]);
+        }
+
+        fn undo(&mut self) {
+            self.shortcut(egui::Key::Z, egui::Modifiers::COMMAND);
+        }
+
+        fn redo(&mut self) {
+            self.shortcut(egui::Key::Z, egui::Modifiers::COMMAND | egui::Modifiers::SHIFT);
+        }
+
+        fn type_text(&mut self, text: &str) {
+            for c in text.chars() {
+                self.frame(vec![egui::Event::Text(c.to_string())]);
+            }
+        }
+    }
+
+    #[test]
+    fn undo_and_redo_actions() {
+        let mut r = Robot::new(vec![Workout { nodes: nested(), ..Workout::new("x") }; 2], vec![]);
+        r.undo(); // rien à annuler
+        assert_eq!(r.outline(), "a [b c] d [e]");
+
+        // Deux suppressions rapprochées s'annulent une par une.
+        r.check(0);
+        r.click("Supprimer la sélection");
+        r.check(0);
+        r.click("Supprimer la sélection");
+        assert_eq!(r.outline(), "d [e]");
+        r.check(0);
+        r.undo();
+        assert_eq!(r.outline(), "[b c] d [e]");
+        assert!(r.app.selection.is_empty());
+        r.undo();
+        assert_eq!(r.outline(), "a [b c] d [e]");
+        r.redo();
+        assert_eq!(r.outline(), "[b c] d [e]");
+        r.shortcut(egui::Key::Y, egui::Modifiers::COMMAND);
+        assert_eq!(r.outline(), "d [e]");
+        r.redo();
+        assert_eq!(r.outline(), "d [e]");
+
+        // Une nouvelle action efface ce qui pouvait être rétabli.
+        r.undo();
+        let h = r.handles();
+        r.drag(3, h[0] + egui::vec2(0.0, -8.0), vec![]);
+        assert_eq!(r.outline(), "d [b c] [e]");
+        r.redo();
+        assert_eq!(r.outline(), "d [b c] [e]");
+        r.undo();
+        assert_eq!(r.outline(), "[b c] d [e]");
+
+        // L'historique ne passe pas d'un entraînement à l'autre.
+        r.app.selected = 1;
+        r.frame(vec![]);
+        r.undo();
+        assert_eq!(outline(&r.app.lib.workouts[1].nodes), "a [b c] d [e]");
+        assert_eq!(r.outline(), "[b c] d [e]");
+    }
+
+    #[test]
+    fn undo_typing() {
+        let mut r = Robot::new(vec![Workout { nodes: nested(), ..Workout::new("Footing") }], vec![]);
+        let name = |r: &Robot| r.app.lib.workouts[0].name.clone();
+        // Le dernier « Footing » affiché est le champ du nom.
+        r.click("Footing");
+        r.shortcut(egui::Key::End, Default::default());
+        r.type_text(" long");
+        for _ in 0..15 {
+            r.frame(vec![]);
+        }
+        r.type_text(" lent");
+        assert_eq!(name(&r), "Footing long lent");
+        // Par groupes de frappe, sans quitter le champ.
+        r.undo();
+        assert_eq!(name(&r), "Footing long");
+        r.undo();
+        assert_eq!(name(&r), "Footing");
+        r.redo();
+        assert_eq!(name(&r), "Footing long");
+
+        // Une saisie et le clic qui la suit sont deux étapes.
+        r.type_text("!");
+        let typed = name(&r);
+        r.click("🗑"); // la dernière corbeille : l'étape « e »
+        assert_eq!(r.outline(), "a [b c] d []");
+        r.undo();
+        assert_eq!((r.outline().as_str(), name(&r)), ("a [b c] d [e]", typed));
+        r.undo();
+        assert_eq!(name(&r), "Footing long");
+    }
+
+    #[test]
+    fn undo_numbers() {
+        let times = |r: &Robot| match &r.app.lib.workouts[0].nodes[0] {
+            Node::Repeat(r) => r.times,
+            Node::Step(_) => unreachable!(),
+        };
+        // 200 fois dépasse la limite : l'éditeur corrige, et ce n'est pas une étape.
+        let nodes = vec![Node::Repeat(Repeat { times: 200, children: vec![named("a")] })];
+        let mut r = Robot::new(vec![Workout { nodes, ..Workout::new("x") }], vec![]);
+        r.frame(vec![]);
+        r.undo();
+        assert_eq!(times(&r), 99);
+
+        // Un glissement entier est une seule étape.
+        let texts = r.frame(vec![]);
+        let pos = texts.iter().find(|(s, _)| s == "99").unwrap().1;
+        let button = |pos, pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: Default::default(),
+        };
+        r.frame(vec![egui::Event::PointerMoved(pos)]);
+        r.frame(vec![button(pos, true)]);
+        for i in 1..=20 {
+            r.frame(vec![egui::Event::PointerMoved(pos - egui::vec2(2.0 * i as f32, 0.0))]);
+        }
+        r.frame(vec![button(pos - egui::vec2(40.0, 0.0), false)]);
+        let dragged = times(&r);
+        assert!(dragged < 95, "{dragged}");
+        r.undo();
+        assert_eq!(times(&r), 99);
+        r.redo();
+        assert_eq!(times(&r), dragged);
+
+        // Au clavier, champ encore ouvert : le texte saisi ne revient pas en quittant le champ.
+        r.click(&dragged.to_string());
+        r.type_text("7");
+        assert_eq!(times(&r), 7);
+        r.undo();
+        assert_eq!(times(&r), dragged);
+        r.click_at(egui::pos2(600.0, 600.0));
+        r.frame(vec![]);
+        assert_eq!(times(&r), dragged);
+    }
+
+    #[test]
+    fn undo_does_not_restore_a_removed_watch_file() {
+        let path = PathBuf::from("/montre/a.fit");
+        let w = Workout { nodes: nested(), watch_file: Some(path.clone()), ..Workout::new("x") };
+        let mut r = Robot::new(vec![w], vec![]);
+        r.check(0);
+        r.click("Supprimer la sélection");
+        r.frame(vec![]);
+        // Comme après un export ou une suppression sur la montre.
+        r.app.lib.workouts[0].watch_file = None;
+        r.app.history.forget_watch_file(&path);
+        r.undo();
+        assert_eq!(r.outline(), "a [b c] d [e]");
+        assert_eq!(r.app.lib.workouts[0].watch_file, None);
     }
 
     #[test]
