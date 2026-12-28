@@ -11,7 +11,23 @@ permissions:
   contents: write
 
 jobs:
+  version:
+    # L'application affiche la version de Cargo.toml : un tag différent publierait
+    # un programme qui se croit périmé et réclame sans cesse une mise à jour.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: Le tag correspond à Cargo.toml
+        if: startsWith(github.ref, 'refs/tags/')
+        run: |
+          version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+          if [ "$GITHUB_REF_NAME" != "v$version" ]; then
+            echo "::error::Le tag $GITHUB_REF_NAME ne correspond pas à la version $version de Cargo.toml."
+            exit 1
+          fi
+
   linux:
+    needs: version
     # Ubuntu 22.04 : binaire compatible avec les distributions un peu anciennes (glibc 2.35).
     runs-on: ubuntu-22.04
     steps:
@@ -38,6 +54,7 @@ jobs:
           path: parcours-*.tar.gz
 
   macos:
+    needs: version
     runs-on: macos-15-intel
     steps:
       - uses: actions/checkout@v7

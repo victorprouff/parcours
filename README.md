@@ -63,9 +63,11 @@ et installe. Sur macOS : `packaging/macos/build-app.sh` construit
 
 ## Publier une version
 
-Mets à jour `version` dans `Cargo.toml`, puis :
+Mets à jour `version` dans `Cargo.toml` et fusionne sur `main`, puis pose le tag
+du même numéro sur `main` à jour (sinon la publication est refusée) :
 
 ```bash
+git switch main && git pull
 git tag v0.1.0
 git push origin v0.1.0
 ```
