@@ -517,7 +517,9 @@ fn workout_editor(ui: &mut egui::Ui, w: &mut Workout) -> bool {
     }
     ui.separator();
     egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
-        nodes_editor(ui, &mut w.nodes, w.sport);
+        let mut lists = Vec::new();
+        nodes_editor(ui, &mut w.nodes, w.sport, &mut Vec::new(), &mut lists);
+        drop_dragged_node(ui, &mut w.nodes, &lists);
     });
     save_template
 }
@@ -529,20 +531,139 @@ enum Action {
     Delete(usize),
 }
 
-fn nodes_editor(ui: &mut egui::Ui, nodes: &mut Vec<Node>, sport: Sport) {
+/// Étape ou répétition en cours de glisser-déposer : son chemin, c'est-à-dire l'index
+/// à suivre à chaque niveau de répétition.
+struct DraggedNode(Vec<usize>);
+
+/// Position à l'écran d'une liste d'étapes (tout l'entraînement ou une répétition).
+struct ListArea {
+    /// Chemin de la répétition ; vide pour l'entraînement lui-même.
+    path: Vec<usize>,
+    rect: egui::Rect,
+    items: Vec<egui::Rect>,
+}
+
+impl ListArea {
+    /// Où insérer un élément lâché à la hauteur `y`.
+    fn index_at(&self, y: f32) -> usize {
+        self.items.iter().filter(|r| r.center().y < y).count()
+    }
+
+    /// Hauteur du trait qui annonce une insertion à l'index `index`.
+    fn line_y(&self, index: usize) -> f32 {
+        match (index.checked_sub(1).map(|i| self.items[i]), self.items.get(index)) {
+            (Some(above), Some(below)) => (above.bottom() + below.top()) / 2.0,
+            (Some(above), None) => above.bottom() + 2.0,
+            (None, Some(below)) => below.top() - 2.0,
+            (None, None) => self.rect.top(),
+        }
+    }
+}
+
+/// Liste désignée par un chemin, si elle existe.
+fn list_at<'a>(nodes: &'a mut Vec<Node>, path: &[usize]) -> Option<&'a mut Vec<Node>> {
+    let Some((first, rest)) = path.split_first() else { return Some(nodes) };
+    match nodes.get_mut(*first)? {
+        Node::Repeat(r) => list_at(&mut r.children, rest),
+        Node::Step(_) => None,
+    }
+}
+
+/// Déplace l'élément `from` à l'index `index` de la liste `list`. Les positions sont
+/// celles d'avant le déplacement. Sans effet si la destination est l'élément lui-même.
+fn move_node(nodes: &mut Vec<Node>, from: &[usize], list: &[usize], mut index: usize) {
+    let Some((&from_index, from_list)) = from.split_last() else { return };
+    if list.starts_with(from) || list_at(nodes, list).is_none_or(|l| index > l.len()) {
+        return;
+    }
+    let Some(source) = list_at(nodes, from_list).filter(|l| from_index < l.len()) else { return };
+    let node = source.remove(from_index);
+    // Le retrait décale ce qui suivait dans la liste d'origine.
+    let mut list = list.to_vec();
+    if list == from_list {
+        if index > from_index {
+            index -= 1;
+        }
+    } else if list.starts_with(from_list) && list[from_list.len()] > from_index {
+        list[from_list.len()] -= 1;
+    }
+    if let Some(target) = list_at(nodes, &list) {
+        target.insert(index, node);
+    }
+}
+
+/// Montre où l'élément glissé va tomber, et le déplace quand on le lâche. Le lâcher en
+/// dehors de l'éditeur, ou appuyer sur Échap, annule.
+fn drop_dragged_node(ui: &mut egui::Ui, nodes: &mut Vec<Node>, lists: &[ListArea]) {
+    let Some(dragged) = egui::DragAndDrop::payload::<DraggedNode>(ui.ctx()) else { return };
+    let from = &dragged.0;
+    let view = ui.clip_rect();
+    let Some(pos) = ui.input(|i| i.pointer.interact_pos()).filter(|p| view.x_range().contains(p.x)) else { return };
+
+    // Fait défiler quand on approche du haut ou du bas.
+    const EDGE: f32 = 30.0;
+    let overshoot = (view.top() + EDGE - pos.y).max(0.0) - (pos.y - view.bottom() + EDGE).max(0.0);
+    if overshoot != 0.0 {
+        let dt = ui.input(|i| i.stable_dt).min(0.1);
+        ui.scroll_with_delta_animation(
+            egui::vec2(0.0, overshoot.clamp(-EDGE, EDGE) * 15.0 * dt),
+            egui::style::ScrollAnimation::none(),
+        );
+        ui.ctx().request_repaint();
+    }
+    if !view.contains(pos) {
+        return;
+    }
+
+    // Les répétitions précèdent la liste qui les contient : la première trouvée est la
+    // plus imbriquée. Une répétition ne peut pas aller dans elle-même.
+    let Some(list) = lists
+        .iter()
+        .filter(|l| !l.path.starts_with(from))
+        .find(|l| l.path.is_empty() || l.rect.y_range().contains(pos.y))
+    else {
+        return;
+    };
+    let index = list.index_at(pos.y);
+    let color = ui.visuals().selection.bg_fill;
+    ui.painter().hline(list.rect.x_range(), list.line_y(index), egui::Stroke::new(3.0, color));
+    if ui.input(|i| i.pointer.any_released()) {
+        egui::DragAndDrop::clear_payload(ui.ctx());
+        move_node(nodes, from, &list.path, index);
+    }
+}
+
+/// `path` est le chemin de la liste affichée ; sa position est ajoutée à `lists`, après
+/// celles des répétitions qu'elle contient.
+fn nodes_editor(
+    ui: &mut egui::Ui,
+    nodes: &mut Vec<Node>,
+    sport: Sport,
+    path: &mut Vec<usize>,
+    lists: &mut Vec<ListArea>,
+) {
+    let top = ui.cursor().top();
+    let mut items = Vec::with_capacity(nodes.len());
     let mut action = None;
     let len = nodes.len();
     for (i, node) in nodes.iter_mut().enumerate() {
+        path.push(i);
         ui.push_id(i, |ui| {
+            if egui::DragAndDrop::payload::<DraggedNode>(ui.ctx()).is_some_and(|d| d.0 == *path) {
+                ui.multiply_opacity(0.4);
+            }
             let color = match node {
                 Node::Step(s) => intensity_color(s.intensity),
                 Node::Repeat(_) => Color32::from_rgb(150, 150, 160),
             };
-            egui::Frame::group(ui.style())
+            let frame = egui::Frame::group(ui.style())
                 .stroke(egui::Stroke::new(1.5, color))
                 .inner_margin(6.0)
                 .show(ui, |ui| {
                     ui.horizontal_wrapped(|ui| {
+                        ui.add(egui::Label::new("☰").selectable(false).sense(egui::Sense::drag()))
+                            .on_hover_text("Glisser pour déplacer, y compris dans une répétition ou en dehors")
+                            .dnd_set_drag_payload(DraggedNode(path.clone()));
                         if ui.add_enabled(i > 0, egui::Button::new("⬆").small()).clicked() {
                             action = Some(Action::Up(i));
                         }
@@ -566,11 +687,16 @@ fn nodes_editor(ui: &mut egui::Ui, nodes: &mut Vec<Node>, sport: Sport) {
                         }
                     });
                     if let Node::Repeat(r) = node {
-                        ui.indent("enfants", |ui| nodes_editor(ui, &mut r.children, sport));
+                        ui.indent("enfants", |ui| nodes_editor(ui, &mut r.children, sport, path, lists));
                     }
                 });
+            items.push(frame.response.rect);
         });
+        path.pop();
     }
+    let buttons = add_buttons(ui, nodes, sport);
+    let rect = egui::Rect::from_x_y_ranges(ui.max_rect().x_range(), top..=buttons.bottom());
+    lists.push(ListArea { path: path.clone(), rect, items });
     match action {
         Some(Action::Up(i)) => nodes.swap(i, i - 1),
         Some(Action::Down(i)) => nodes.swap(i, i + 1),
@@ -580,6 +706,10 @@ fn nodes_editor(ui: &mut egui::Ui, nodes: &mut Vec<Node>, sport: Sport) {
         }
         None => {}
     }
+}
+
+/// Boutons d'ajout à la fin d'une liste. Renvoie la place qu'ils occupent.
+fn add_buttons(ui: &mut egui::Ui, nodes: &mut Vec<Node>, sport: Sport) -> egui::Rect {
     ui.horizontal(|ui| {
         if sport == Sport::Strength {
             if ui.button("+ Exercice").clicked() {
@@ -605,7 +735,9 @@ fn nodes_editor(ui: &mut egui::Ui, nodes: &mut Vec<Node>, sport: Sport) {
                 ],
             }));
         }
-    });
+    })
+    .response
+    .rect
 }
 
 fn intensity_editor(ui: &mut egui::Ui, step: &mut Step, sport: Sport) {
@@ -859,6 +991,173 @@ mod tests {
             self.frame(vec![button(true)]);
             self.frame(vec![button(false)]);
         }
+
+        /// Hauteurs des poignées, de haut en bas.
+        fn handles(&mut self) -> Vec<egui::Pos2> {
+            self.frame(vec![]);
+            self.frame(vec![]);
+            self.frame(vec![]).into_iter().filter(|(s, _)| s == "☰").map(|(_, p)| p).collect()
+        }
+
+        /// Fait glisser la poignée `from` (la énième à l'écran) jusqu'à `to`.
+        /// `before_release` : événements envoyés juste avant de lâcher.
+        fn drag(&mut self, from: usize, to: egui::Pos2, before_release: Vec<egui::Event>) {
+            let start = self.handles()[from];
+            let button = |pos, pressed| egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: Default::default(),
+            };
+            self.frame(vec![egui::Event::PointerMoved(start)]);
+            self.frame(vec![button(start, true)]);
+            self.frame(vec![egui::Event::PointerMoved(start.lerp(to, 0.5))]);
+            self.frame(vec![egui::Event::PointerMoved(to)]);
+            self.frame(before_release);
+            self.frame(vec![button(to, false)]);
+            self.frame(vec![]);
+        }
+
+        /// Ordre des étapes, désignées par leur nom ; « [ ] » entoure une répétition.
+        fn outline(&self) -> String {
+            outline(&self.app.lib.workouts[0].nodes)
+        }
+    }
+
+    fn outline(nodes: &[Node]) -> String {
+        let names: Vec<String> = nodes
+            .iter()
+            .map(|n| match n {
+                Node::Step(s) => s.name.clone(),
+                Node::Repeat(r) => format!("[{}]", outline(&r.children)),
+            })
+            .collect();
+        names.join(" ")
+    }
+
+    fn named(name: &str) -> Node {
+        let mut s = Step::new(Intensity::Active, Duration::LapButton, Target::Open);
+        s.name = name.into();
+        Node::Step(s)
+    }
+
+    /// « a [b c] d [e] »
+    fn nested() -> Vec<Node> {
+        let repeat = |children| Node::Repeat(Repeat { times: 2, children });
+        vec![named("a"), repeat(vec![named("b"), named("c")]), named("d"), repeat(vec![named("e")])]
+    }
+
+    #[test]
+    fn move_node_everywhere() {
+        let check = |from: &[usize], list: &[usize], index, expected: &str| {
+            let mut nodes = nested();
+            move_node(&mut nodes, from, list, index);
+            assert_eq!(outline(&nodes), expected, "{from:?} → {list:?}/{index}");
+        };
+        // Dans la même liste.
+        check(&[0], &[], 3, "[b c] d a [e]");
+        check(&[2], &[], 0, "d a [b c] [e]");
+        check(&[0], &[], 0, "a [b c] d [e]");
+        check(&[0], &[], 1, "a [b c] d [e]");
+        // Vers une répétition située après, puis avant.
+        check(&[0], &[1], 1, "[b a c] d [e]");
+        check(&[2], &[1], 2, "a [b c d] [e]");
+        // Hors d'une répétition, et d'une répétition à l'autre.
+        check(&[1, 0], &[], 1, "a b [c] d [e]");
+        check(&[1, 1], &[], 4, "a [b] d [e] c");
+        check(&[1, 0], &[3], 1, "a [c] d [e b]");
+        // Une répétition entière, mais jamais dans elle-même.
+        check(&[1], &[3], 0, "a d [[b c] e]");
+        check(&[1], &[1], 0, "a [b c] d [e]");
+        // Positions inexistantes.
+        check(&[9], &[], 0, "a [b c] d [e]");
+        check(&[0], &[2], 0, "a [b c] d [e]");
+        check(&[0], &[], 9, "a [b c] d [e]");
+    }
+
+    #[test]
+    fn drag_and_drop() {
+        let robot = || Robot::new(vec![Workout { nodes: nested(), ..Workout::new("x") }], vec![]);
+        // Poignées à l'écran : a, [, b, c, d, [, e.
+        let above = egui::vec2(0.0, -8.0);
+        let below = egui::vec2(0.0, 8.0);
+
+        // Dans une répétition.
+        let mut r = robot();
+        let h = r.handles();
+        assert_eq!(h.len(), 7);
+        r.drag(0, h[2] + below, vec![]);
+        assert_eq!(r.outline(), "[b a c] d [e]");
+
+        // En dehors, au-dessus de la répétition.
+        let mut r = robot();
+        r.drag(3, h[1] + above, vec![]);
+        assert_eq!(r.outline(), "a c [b] d [e]");
+
+        // En dehors, tout en bas.
+        let mut r = robot();
+        r.drag(2, egui::pos2(h[0].x, 600.0), vec![]);
+        assert_eq!(r.outline(), "a [c] d [e] b");
+
+        // La dernière étape sort : la répétition vide peut encore en recevoir.
+        let mut r = robot();
+        r.drag(6, h[0] + above, vec![]);
+        assert_eq!(r.outline(), "e a [b c] d []");
+        let h2 = r.handles();
+        r.drag(1, h2[6] + egui::vec2(0.0, 28.0), vec![]);
+        assert_eq!(r.outline(), "e [b c] d [a]");
+
+        // Une répétition entière.
+        let mut r = robot();
+        r.drag(1, h[4] + below, vec![]);
+        assert_eq!(r.outline(), "a d [b c] [e]");
+
+        // Annulations : Échap, ou lâcher sur un autre panneau.
+        let escape = egui::Event::Key {
+            key: egui::Key::Escape,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Default::default(),
+        };
+        let mut r = robot();
+        r.drag(0, h[2] + below, vec![escape]);
+        assert_eq!(r.outline(), "a [b c] d [e]");
+        r.drag(0, egui::pos2(50.0, h[4].y), vec![]);
+        assert_eq!(r.outline(), "a [b c] d [e]");
+    }
+
+    #[test]
+    fn dragging_near_the_bottom_scrolls() {
+        let nodes = (0..40).map(|i| named(&i.to_string())).collect();
+        let mut r = Robot::new(vec![Workout { nodes, ..Workout::new("x") }], vec![]);
+        let start = r.handles()[0];
+        let to = egui::pos2(start.x, 640.0);
+        r.frame(vec![egui::Event::PointerMoved(start)]);
+        r.frame(vec![egui::Event::PointerButton {
+            pos: start,
+            button: egui::PointerButton::Primary,
+            pressed: true,
+            modifiers: Default::default(),
+        }]);
+        r.frame(vec![egui::Event::PointerMoved(to)]);
+        for _ in 0..200 {
+            r.frame(vec![]);
+        }
+        r.frame(vec![egui::Event::PointerButton {
+            pos: to,
+            button: egui::PointerButton::Primary,
+            pressed: false,
+            modifiers: Default::default(),
+        }]);
+        assert!(r.outline().ends_with("39 0"), "{}", r.outline());
+    }
+
+    #[test]
+    fn handle_glyph_exists() {
+        let mut r = Robot::new(vec![], vec![]);
+        r.frame(vec![]);
+        assert!(r.ctx.fonts_mut(|f| f.has_glyph(&egui::FontId::default(), '☰')));
     }
 
     #[test]
