@@ -5,6 +5,7 @@ use crate::storage::{self, Library};
 use crate::update::{self, Release};
 use crate::watch::{self, WatchWorkout};
 use eframe::egui::{self, Color32, ComboBox, DragValue, RichText};
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 
 /// Contenu de la montre branchée.
@@ -33,6 +34,11 @@ pub struct ParcoursApp {
     dirty_since: Option<f64>,
     /// `None` si la montre n'est pas branchée (ou le dossier d'export pas réglé).
     watch: Option<WatchState>,
+    /// Étapes et répétitions cochées dans l'éditeur.
+    selection: Selection,
+    /// Entraînement auquel s'applique `selection` : son index et la taille de la
+    /// bibliothèque, car une suppression décale les index.
+    selection_key: (usize, usize),
     confirm_delete: Option<Deletion>,
     /// Modèle à enregistrer à la place de celui de même nom, en attente de confirmation.
     confirm_replace: Option<Workout>,
@@ -53,6 +59,8 @@ impl ParcoursApp {
             saved_json,
             dirty_since: None,
             watch: None,
+            selection: Selection::new(),
+            selection_key: (0, 0),
             confirm_delete: None,
             confirm_replace: None,
             update_rx: Some(update::check_in_background(ctx.clone())),
@@ -463,9 +471,14 @@ impl ParcoursApp {
         });
         egui::Panel::left("bibliotheque").default_size(220.0).show(ui, |ui| self.library_panel(ui));
         egui::Panel::right("montre").default_size(240.0).show(ui, |ui| self.watch_panel(ui));
+        let key = (self.selected, self.lib.workouts.len());
+        if self.selection_key != key {
+            self.selection_key = key;
+            self.selection.clear();
+        }
         let mut save_template = false;
         egui::CentralPanel::default().show(ui, |ui| match self.lib.workouts.get_mut(self.selected) {
-            Some(w) => save_template = workout_editor(ui, w),
+            Some(w) => save_template = workout_editor(ui, w, &mut self.selection),
             None => {
                 ui.label("Crée un entraînement avec « + Course », « + Muscu » ou un modèle.");
             }
@@ -493,7 +506,7 @@ impl eframe::App for ParcoursApp {
 // Éditeur
 
 /// Renvoie vrai si l'utilisateur demande à enregistrer l'entraînement comme modèle.
-fn workout_editor(ui: &mut egui::Ui, w: &mut Workout) -> bool {
+fn workout_editor(ui: &mut egui::Ui, w: &mut Workout, selection: &mut Selection) -> bool {
     let mut save_template = false;
     ui.horizontal(|ui| {
         ui.label("Nom :");
@@ -516,12 +529,91 @@ fn workout_editor(ui: &mut egui::Ui, w: &mut Workout) -> bool {
         w.watch_file = None;
     }
     ui.separator();
+    selection_bar(ui, &mut w.nodes, selection);
     egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
-        let mut lists = Vec::new();
-        nodes_editor(ui, &mut w.nodes, w.sport, &mut Vec::new(), &mut lists);
-        drop_dragged_node(ui, &mut w.nodes, &lists);
+        let mut editor = NodesEditor { sport: w.sport, selection, lists: Vec::new() };
+        editor.show(ui, &mut w.nodes, &mut Vec::new());
+        if drop_dragged_node(ui, &mut w.nodes, &editor.lists) {
+            selection.clear();
+        }
     });
     save_template
+}
+
+/// Chemins des éléments cochés (voir `DraggedNode`). Vidée dès que l'ordre des éléments
+/// change, puisque les chemins ne désignent alors plus les mêmes.
+type Selection = BTreeSet<Vec<usize>>;
+
+/// Vrai si une répétition contenant `path` est sélectionnée.
+fn inside_selection(selection: &Selection, path: &[usize]) -> bool {
+    (1..path.len()).any(|n| selection.contains(&path[..n]))
+}
+
+/// Sélection sans les éléments déjà contenus dans une répétition sélectionnée.
+fn outermost(selection: &Selection) -> Vec<Vec<usize>> {
+    selection.iter().filter(|p| !inside_selection(selection, p)).cloned().collect()
+}
+
+fn delete_selection(nodes: &mut Vec<Node>, selection: &Selection) {
+    // De la fin vers le début : les chemins restants gardent leur sens.
+    for path in outermost(selection).iter().rev() {
+        let Some((&i, list)) = path.split_last() else { continue };
+        if let Some(list) = list_at(nodes, list).filter(|l| i < l.len()) {
+            list.remove(i);
+        }
+    }
+}
+
+/// Copie d'un bloc les éléments sélectionnés, à la suite du dernier d'entre eux. Dans
+/// chaque répétition, les copies restent dans la répétition.
+fn duplicate_selection(nodes: &mut Vec<Node>, selection: &Selection) {
+    let mut by_list: BTreeMap<Vec<usize>, Vec<usize>> = BTreeMap::new();
+    for mut path in outermost(selection) {
+        if let Some(i) = path.pop() {
+            by_list.entry(path).or_default().push(i);
+        }
+    }
+    // De la fin vers le début, selon l'endroit où vont les copies.
+    let mut groups: Vec<_> = by_list.into_iter().collect();
+    groups.sort_by_key(|(list, items)| {
+        let mut at = list.clone();
+        at.extend(items.last());
+        std::cmp::Reverse(at)
+    });
+    for (list, items) in groups {
+        let Some(list) = list_at(nodes, &list) else { continue };
+        let copies: Vec<Node> = items.iter().filter_map(|&i| list.get(i).cloned()).collect();
+        let at = items.last().map_or(0, |i| i + 1).min(list.len());
+        list.splice(at..at, copies);
+    }
+}
+
+/// Actions sur les éléments cochés. Toujours affichée, pour que la liste ne bouge pas
+/// quand on coche.
+fn selection_bar(ui: &mut egui::Ui, nodes: &mut Vec<Node>, selection: &mut Selection) {
+    ui.horizontal(|ui| {
+        if ui.add_enabled(!nodes.is_empty(), egui::Button::new("Tout sélectionner")).clicked() {
+            *selection = (0..nodes.len()).map(|i| vec![i]).collect();
+        }
+        let count = outermost(selection).len();
+        if count == 0 {
+            ui.label(RichText::new("Coche des éléments pour les dupliquer ou les supprimer ensemble.").weak());
+            return;
+        }
+        if ui.button("Désélectionner").clicked() {
+            selection.clear();
+        }
+        ui.separator();
+        ui.label(if count == 1 { "1 élément :".to_string() } else { format!("{count} éléments :") });
+        if ui.button("Dupliquer la sélection").clicked() {
+            duplicate_selection(nodes, selection);
+            selection.clear();
+        }
+        if ui.button("Supprimer la sélection").clicked() {
+            delete_selection(nodes, selection);
+            selection.clear();
+        }
+    });
 }
 
 enum Action {
@@ -593,12 +685,12 @@ fn move_node(nodes: &mut Vec<Node>, from: &[usize], list: &[usize], mut index: u
 }
 
 /// Montre où l'élément glissé va tomber, et le déplace quand on le lâche. Le lâcher en
-/// dehors de l'éditeur, ou appuyer sur Échap, annule.
-fn drop_dragged_node(ui: &mut egui::Ui, nodes: &mut Vec<Node>, lists: &[ListArea]) {
-    let Some(dragged) = egui::DragAndDrop::payload::<DraggedNode>(ui.ctx()) else { return };
+/// dehors de l'éditeur, ou appuyer sur Échap, annule. Renvoie vrai si on l'a lâché.
+fn drop_dragged_node(ui: &mut egui::Ui, nodes: &mut Vec<Node>, lists: &[ListArea]) -> bool {
+    let Some(dragged) = egui::DragAndDrop::payload::<DraggedNode>(ui.ctx()) else { return false };
     let from = &dragged.0;
     let view = ui.clip_rect();
-    let Some(pos) = ui.input(|i| i.pointer.interact_pos()).filter(|p| view.x_range().contains(p.x)) else { return };
+    let Some(pos) = ui.input(|i| i.pointer.interact_pos()).filter(|p| view.x_range().contains(p.x)) else { return false };
 
     // Fait défiler quand on approche du haut ou du bas.
     const EDGE: f32 = 30.0;
@@ -612,7 +704,7 @@ fn drop_dragged_node(ui: &mut egui::Ui, nodes: &mut Vec<Node>, lists: &[ListArea
         ui.ctx().request_repaint();
     }
     if !view.contains(pos) {
-        return;
+        return false;
     }
 
     // Les répétitions précèdent la liste qui les contient : la première trouvée est la
@@ -622,89 +714,110 @@ fn drop_dragged_node(ui: &mut egui::Ui, nodes: &mut Vec<Node>, lists: &[ListArea
         .filter(|l| !l.path.starts_with(from))
         .find(|l| l.path.is_empty() || l.rect.y_range().contains(pos.y))
     else {
-        return;
+        return false;
     };
     let index = list.index_at(pos.y);
     let color = ui.visuals().selection.bg_fill;
     ui.painter().hline(list.rect.x_range(), list.line_y(index), egui::Stroke::new(3.0, color));
-    if ui.input(|i| i.pointer.any_released()) {
+    let released = ui.input(|i| i.pointer.any_released());
+    if released {
         egui::DragAndDrop::clear_payload(ui.ctx());
         move_node(nodes, from, &list.path, index);
     }
+    released
 }
 
-/// `path` est le chemin de la liste affichée ; sa position est ajoutée à `lists`, après
-/// celles des répétitions qu'elle contient.
-fn nodes_editor(
-    ui: &mut egui::Ui,
-    nodes: &mut Vec<Node>,
+struct NodesEditor<'a> {
     sport: Sport,
-    path: &mut Vec<usize>,
-    lists: &mut Vec<ListArea>,
-) {
-    let top = ui.cursor().top();
-    let mut items = Vec::with_capacity(nodes.len());
-    let mut action = None;
-    let len = nodes.len();
-    for (i, node) in nodes.iter_mut().enumerate() {
-        path.push(i);
-        ui.push_id(i, |ui| {
-            if egui::DragAndDrop::payload::<DraggedNode>(ui.ctx()).is_some_and(|d| d.0 == *path) {
-                ui.multiply_opacity(0.4);
-            }
-            let color = match node {
-                Node::Step(s) => intensity_color(s.intensity),
-                Node::Repeat(_) => Color32::from_rgb(150, 150, 160),
-            };
-            let frame = egui::Frame::group(ui.style())
-                .stroke(egui::Stroke::new(1.5, color))
-                .inner_margin(6.0)
-                .show(ui, |ui| {
-                    ui.horizontal_wrapped(|ui| {
-                        ui.add(egui::Label::new("☰").selectable(false).sense(egui::Sense::drag()))
-                            .on_hover_text("Glisser pour déplacer, y compris dans une répétition ou en dehors")
-                            .dnd_set_drag_payload(DraggedNode(path.clone()));
-                        if ui.add_enabled(i > 0, egui::Button::new("⬆").small()).clicked() {
-                            action = Some(Action::Up(i));
-                        }
-                        if ui.add_enabled(i + 1 < len, egui::Button::new("⬇").small()).clicked() {
-                            action = Some(Action::Down(i));
-                        }
-                        if ui.small_button("📋").on_hover_text("Dupliquer").clicked() {
-                            action = Some(Action::Duplicate(i));
-                        }
-                        if ui.small_button("🗑").on_hover_text("Supprimer").clicked() {
-                            action = Some(Action::Delete(i));
-                        }
-                        ui.separator();
-                        match node {
-                            Node::Step(step) if sport == Sport::Strength => strength_step_editor(ui, step),
-                            Node::Step(step) => step_editor(ui, step),
-                            Node::Repeat(r) => {
-                                ui.label(RichText::new("Répéter").strong());
-                                ui.add(DragValue::new(&mut r.times).range(1..=99).suffix(" fois"));
+    selection: &'a mut Selection,
+    /// Listes affichées, chaque répétition avant la liste qui la contient.
+    lists: Vec<ListArea>,
+}
+
+impl NodesEditor<'_> {
+    /// Affiche la liste dont `path` est le chemin.
+    fn show(&mut self, ui: &mut egui::Ui, nodes: &mut Vec<Node>, path: &mut Vec<usize>) {
+        let top = ui.cursor().top();
+        let mut items = Vec::with_capacity(nodes.len());
+        let mut action = None;
+        let len = nodes.len();
+        for (i, node) in nodes.iter_mut().enumerate() {
+            path.push(i);
+            ui.push_id(i, |ui| {
+                if egui::DragAndDrop::payload::<DraggedNode>(ui.ctx()).is_some_and(|d| d.0 == *path) {
+                    ui.multiply_opacity(0.4);
+                }
+                let inside = inside_selection(self.selection, path);
+                let color = match node {
+                    Node::Step(s) => intensity_color(s.intensity),
+                    Node::Repeat(_) => Color32::from_rgb(150, 150, 160),
+                };
+                let frame = egui::Frame::group(ui.style())
+                    .stroke(egui::Stroke::new(1.5, color))
+                    .inner_margin(6.0)
+                    .show(ui, |ui| {
+                        ui.horizontal_wrapped(|ui| {
+                            // Boutons resserrés, pour que l'étape tienne si possible sur une ligne.
+                            let spacing = ui.spacing().item_spacing.x;
+                            ui.spacing_mut().item_spacing.x = 3.0;
+                            ui.add(egui::Label::new("☰").selectable(false).sense(egui::Sense::drag()))
+                                .on_hover_text("Glisser pour déplacer, y compris dans une répétition ou en dehors")
+                                .dnd_set_drag_payload(DraggedNode(path.clone()));
+                            // Dans une répétition cochée, tout l'est d'office.
+                            let mut checked = inside || self.selection.contains(path);
+                            if ui.add_enabled(!inside, egui::Checkbox::without_text(&mut checked)).changed() {
+                                if checked {
+                                    self.selection.insert(path.clone());
+                                } else {
+                                    self.selection.remove(path);
+                                }
                             }
+                            if ui.add_enabled(i > 0, egui::Button::new("⬆").small()).clicked() {
+                                action = Some(Action::Up(i));
+                            }
+                            if ui.add_enabled(i + 1 < len, egui::Button::new("⬇").small()).clicked() {
+                                action = Some(Action::Down(i));
+                            }
+                            if ui.small_button("📋").on_hover_text("Dupliquer").clicked() {
+                                action = Some(Action::Duplicate(i));
+                            }
+                            if ui.small_button("🗑").on_hover_text("Supprimer").clicked() {
+                                action = Some(Action::Delete(i));
+                            }
+                            ui.spacing_mut().item_spacing.x = spacing;
+                            ui.separator();
+                            match node {
+                                Node::Step(step) if self.sport == Sport::Strength => strength_step_editor(ui, step),
+                                Node::Step(step) => step_editor(ui, step),
+                                Node::Repeat(r) => {
+                                    ui.label(RichText::new("Répéter").strong());
+                                    ui.add(DragValue::new(&mut r.times).range(1..=99).suffix(" fois"));
+                                }
+                            }
+                        });
+                        if let Node::Repeat(r) = node {
+                            ui.indent("enfants", |ui| self.show(ui, &mut r.children, path));
                         }
                     });
-                    if let Node::Repeat(r) = node {
-                        ui.indent("enfants", |ui| nodes_editor(ui, &mut r.children, sport, path, lists));
-                    }
-                });
-            items.push(frame.response.rect);
-        });
-        path.pop();
-    }
-    let buttons = add_buttons(ui, nodes, sport);
-    let rect = egui::Rect::from_x_y_ranges(ui.max_rect().x_range(), top..=buttons.bottom());
-    lists.push(ListArea { path: path.clone(), rect, items });
-    match action {
-        Some(Action::Up(i)) => nodes.swap(i, i - 1),
-        Some(Action::Down(i)) => nodes.swap(i, i + 1),
-        Some(Action::Duplicate(i)) => nodes.insert(i + 1, nodes[i].clone()),
-        Some(Action::Delete(i)) => {
-            nodes.remove(i);
+                items.push(frame.response.rect);
+            });
+            path.pop();
         }
-        None => {}
+        let buttons = add_buttons(ui, nodes, self.sport);
+        let rect = egui::Rect::from_x_y_ranges(ui.max_rect().x_range(), top..=buttons.bottom());
+        self.lists.push(ListArea { path: path.clone(), rect, items });
+        if action.is_some() {
+            self.selection.clear();
+        }
+        match action {
+            Some(Action::Up(i)) => nodes.swap(i, i - 1),
+            Some(Action::Down(i)) => nodes.swap(i, i + 1),
+            Some(Action::Duplicate(i)) => nodes.insert(i + 1, nodes[i].clone()),
+            Some(Action::Delete(i)) => {
+                nodes.remove(i);
+            }
+            None => {}
+        }
     }
 }
 
@@ -945,6 +1058,8 @@ mod tests {
                 saved_json: String::new(),
                 dirty_since: None,
                 watch: None,
+                selection: Selection::new(),
+                selection_key: (0, 0),
                 confirm_delete: None,
                 confirm_replace: None,
                 update_rx: None,
@@ -981,6 +1096,10 @@ mod tests {
             self.frame(vec![]);
             let texts = self.frame(vec![]);
             let pos = texts.iter().rev().find(|(s, _)| s == label).unwrap_or_else(|| panic!("« {label} » absent : {texts:?}")).1;
+            self.click_at(pos);
+        }
+
+        fn click_at(&mut self, pos: egui::Pos2) {
             let button = |pressed| egui::Event::PointerButton {
                 pos,
                 button: egui::PointerButton::Primary,
@@ -1016,6 +1135,12 @@ mod tests {
             self.frame(before_release);
             self.frame(vec![button(to, false)]);
             self.frame(vec![]);
+        }
+
+        /// Coche ou décoche l'élément dont la poignée est la énième à l'écran.
+        fn check(&mut self, item: usize) {
+            let pos = self.handles()[item] + egui::vec2(22.0, 0.0);
+            self.click_at(pos);
         }
 
         /// Ordre des étapes, désignées par leur nom ; « [ ] » entoure une répétition.
@@ -1073,6 +1198,78 @@ mod tests {
         check(&[9], &[], 0, "a [b c] d [e]");
         check(&[0], &[2], 0, "a [b c] d [e]");
         check(&[0], &[], 9, "a [b c] d [e]");
+    }
+
+    #[test]
+    fn duplicate_and_delete_paths() {
+        let check = |paths: &[&[usize]], duplicated: &str, deleted: &str| {
+            let selection: Selection = paths.iter().map(|p| p.to_vec()).collect();
+            let mut nodes = nested();
+            duplicate_selection(&mut nodes, &selection);
+            assert_eq!(outline(&nodes), duplicated, "copie de {paths:?}");
+            let mut nodes = nested();
+            delete_selection(&mut nodes, &selection);
+            assert_eq!(outline(&nodes), deleted, "suppression de {paths:?}");
+        };
+        check(&[], "a [b c] d [e]", "a [b c] d [e]");
+        // Les copies forment un bloc, dans l'ordre.
+        check(&[&[0], &[1]], "a [b c] a [b c] d [e]", "d [e]");
+        check(&[&[0], &[2]], "a [b c] d a d [e]", "[b c] [e]");
+        // À plusieurs niveaux à la fois.
+        check(&[&[0], &[1, 0], &[1, 1], &[3, 0]], "a a [b c b c] d [e e]", "[] d []");
+        check(&[&[1, 0], &[2]], "a [b b c] d d [e]", "a [c] [e]");
+        // Un élément d'une répétition sélectionnée ne compte pas deux fois.
+        check(&[&[1], &[1, 0]], "a [b c] [b c] d [e]", "a d [e]");
+    }
+
+    #[test]
+    fn select_several() {
+        // Poignées à l'écran : a, [, b, c, d, [, e.
+        let robot = || Robot::new(vec![Workout { nodes: nested(), ..Workout::new("x") }; 2], vec![]);
+
+        let mut r = robot();
+        r.check(0);
+        r.check(3);
+        r.check(4);
+        r.check(4); // décoché
+        r.click("Dupliquer la sélection");
+        assert_eq!(r.outline(), "a a [b c c] d [e]");
+        assert!(r.app.selection.is_empty());
+
+        // Une répétition cochée entraîne son contenu, qui ne se coche plus à part.
+        let mut r = robot();
+        r.check(1);
+        r.check(2);
+        assert_eq!(r.app.selection.len(), 1);
+        r.check(4);
+        r.click("Supprimer la sélection");
+        assert_eq!(r.outline(), "a [e]");
+
+        let mut r = robot();
+        r.click("Tout sélectionner");
+        r.click("Désélectionner");
+        assert!(r.app.selection.is_empty());
+        r.click("Tout sélectionner");
+        r.click("Supprimer la sélection");
+        assert_eq!(r.outline(), "");
+
+        // Rien ne reste coché si l'ordre change ou si on change d'entraînement.
+        let mut r = robot();
+        r.check(0);
+        let h = r.handles();
+        r.drag(0, h[4] + egui::vec2(0.0, 8.0), vec![]);
+        assert_eq!(r.outline(), "[b c] d a [e]");
+        assert!(r.app.selection.is_empty());
+        r.check(0);
+        assert_eq!(r.app.selection.len(), 1);
+        r.app.selected = 1;
+        r.frame(vec![]);
+        assert!(r.app.selection.is_empty());
+        r.check(0);
+        r.app.lib.workouts.remove(0);
+        r.app.selected = 0;
+        r.frame(vec![]);
+        assert!(r.app.selection.is_empty());
     }
 
     #[test]

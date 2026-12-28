@@ -13,6 +13,7 @@ et de musculation au poids du corps, et les déposer directement sur une montre 
 - Cible : libre, allure (min/km), vitesse (km/h), zone cardio ou plage de FC.
 - Répétitions (imbriquables) pour le fractionné.
 - Glisser-déposer (poignée ☰) pour réordonner les étapes, les mettre dans une répétition ou les en sortir.
+- Sélection multiple (cases à cocher) pour dupliquer ou supprimer plusieurs étapes d'un coup.
 - Musculation : exercices au poids du corps, en répétitions ou au temps, avec séries et repos.
 - Modèles : enregistre un entraînement comme modèle pour le recréer en un clic
   (un modèle « Renforcement » est fourni).
