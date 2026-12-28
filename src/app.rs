@@ -581,14 +581,14 @@ fn workout_editor(ui: &mut egui::Ui, w: &mut Workout, selection: &mut Selection)
     egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
         let mut editor = NodesEditor { sport: w.sport, selection, lists: Vec::new() };
         editor.show(ui, &mut w.nodes, &mut Vec::new());
-        if drop_dragged_node(ui, &mut w.nodes, &editor.lists) {
+        if drop_dragged_nodes(ui, &mut w.nodes, &editor.lists) {
             selection.clear();
         }
     });
     save_template
 }
 
-/// Chemins des éléments cochés (voir `DraggedNode`). Vidée dès que l'ordre des éléments
+/// Chemins des éléments cochés (voir `DraggedNodes`). Vidée dès que l'ordre des éléments
 /// change, puisque les chemins ne désignent alors plus les mêmes.
 type Selection = BTreeSet<Vec<usize>>;
 
@@ -645,7 +645,7 @@ fn selection_bar(ui: &mut egui::Ui, nodes: &mut Vec<Node>, selection: &mut Selec
         }
         let count = outermost(selection).len();
         if count == 0 {
-            ui.label(RichText::new("Coche des éléments pour les dupliquer ou les supprimer ensemble.").weak());
+            ui.label(RichText::new("Coche des éléments pour les déplacer, les dupliquer ou les supprimer ensemble.").weak());
             return;
         }
         if ui.button("Désélectionner").clicked() {
@@ -671,9 +671,9 @@ enum Action {
     Delete(usize),
 }
 
-/// Étape ou répétition en cours de glisser-déposer : son chemin, c'est-à-dire l'index
-/// à suivre à chaque niveau de répétition.
-struct DraggedNode(Vec<usize>);
+/// Étapes et répétitions en cours de glisser-déposer : leurs chemins, c'est-à-dire l'index
+/// à suivre à chaque niveau de répétition. Mêmes conditions que pour `move_nodes`.
+struct DraggedNodes(Vec<Vec<usize>>);
 
 /// Position à l'écran d'une liste d'étapes (tout l'entraînement ou une répétition).
 struct ListArea {
@@ -709,35 +709,44 @@ fn list_at<'a>(nodes: &'a mut Vec<Node>, path: &[usize]) -> Option<&'a mut Vec<N
     }
 }
 
-/// Déplace l'élément `from` à l'index `index` de la liste `list`. Les positions sont
-/// celles d'avant le déplacement. Sans effet si la destination est l'élément lui-même.
-fn move_node(nodes: &mut Vec<Node>, from: &[usize], list: &[usize], mut index: usize) {
-    let Some((&from_index, from_list)) = from.split_last() else { return };
-    if list.starts_with(from) || list_at(nodes, list).is_none_or(|l| index > l.len()) {
+/// Déplace d'un bloc les éléments `from` à l'index `index` de la liste `list`, dans leur
+/// ordre d'affichage. `from` est trié, sans élément contenu dans un autre (voir
+/// `outermost`). Les positions sont celles d'avant le déplacement. Sans effet si la
+/// destination est dans un des éléments déplacés.
+fn move_nodes(nodes: &mut Vec<Node>, from: &[Vec<usize>], list: &[usize], mut index: usize) {
+    if from.iter().any(|f| list.starts_with(f)) || list_at(nodes, list).is_none_or(|l| index > l.len()) {
         return;
     }
-    let Some(source) = list_at(nodes, from_list).filter(|l| from_index < l.len()) else { return };
-    let node = source.remove(from_index);
-    // Le retrait décale ce qui suivait dans la liste d'origine.
     let mut list = list.to_vec();
-    if list == from_list {
-        if index > from_index {
-            index -= 1;
+    let mut moved = Vec::with_capacity(from.len());
+    // De la fin vers le début : les chemins restants gardent leur sens.
+    for path in from.iter().rev() {
+        let Some((&from_index, from_list)) = path.split_last() else { continue };
+        let Some(source) = list_at(nodes, from_list).filter(|l| from_index < l.len()) else { continue };
+        moved.push(source.remove(from_index));
+        // Le retrait décale ce qui suivait dans la liste d'origine.
+        if list == from_list {
+            if index > from_index {
+                index -= 1;
+            }
+        } else if list.starts_with(from_list) && list[from_list.len()] > from_index {
+            list[from_list.len()] -= 1;
         }
-    } else if list.starts_with(from_list) && list[from_list.len()] > from_index {
-        list[from_list.len()] -= 1;
     }
     if let Some(target) = list_at(nodes, &list) {
-        target.insert(index, node);
+        target.splice(index..index, moved.into_iter().rev());
     }
 }
 
-/// Montre où l'élément glissé va tomber, et le déplace quand on le lâche. Le lâcher sur
-/// un autre panneau, ou appuyer sur Échap, annule. Renvoie vrai si on l'a lâché.
-fn drop_dragged_node(ui: &mut egui::Ui, nodes: &mut Vec<Node>, lists: &[ListArea]) -> bool {
-    let Some(dragged) = egui::DragAndDrop::payload::<DraggedNode>(ui.ctx()) else { return false };
+/// Montre où les éléments glissés vont tomber, et les déplace quand on les lâche. Les
+/// lâcher sur un autre panneau, ou appuyer sur Échap, annule. Renvoie vrai si on les a lâchés.
+fn drop_dragged_nodes(ui: &mut egui::Ui, nodes: &mut Vec<Node>, lists: &[ListArea]) -> bool {
+    let Some(dragged) = egui::DragAndDrop::payload::<DraggedNodes>(ui.ctx()) else { return false };
     let from = &dragged.0;
     let view = ui.clip_rect();
+    if let Some(pos) = ui.input(|i| i.pointer.interact_pos()).filter(|_| from.len() > 1) {
+        drag_label(ui, pos, &format!("{} éléments", from.len()));
+    }
     let Some(pos) = ui.input(|i| i.pointer.interact_pos()).filter(|p| view.x_range().contains(p.x)) else { return false };
 
     // Fait défiler quand on approche du haut ou du bas.
@@ -761,7 +770,7 @@ fn drop_dragged_node(ui: &mut egui::Ui, nodes: &mut Vec<Node>, lists: &[ListArea
     // plus imbriquée. Une répétition ne peut pas aller dans elle-même.
     let Some(list) = lists
         .iter()
-        .filter(|l| !l.path.starts_with(from))
+        .filter(|l| !from.iter().any(|f| l.path.starts_with(f)))
         .find(|l| l.path.is_empty() || l.rect.y_range().contains(pos.y))
     else {
         return false;
@@ -775,9 +784,19 @@ fn drop_dragged_node(ui: &mut egui::Ui, nodes: &mut Vec<Node>, lists: &[ListArea
     let released = ui.input(|i| i.pointer.any_released());
     if released {
         egui::DragAndDrop::clear_payload(ui.ctx());
-        move_node(nodes, from, &list.path, index);
+        move_nodes(nodes, from, &list.path, index);
     }
     released
+}
+
+/// Étiquette qui suit le pointeur `pos` pendant un glissement.
+fn drag_label(ui: &egui::Ui, pos: egui::Pos2, text: &str) {
+    let painter = ui.ctx().layer_painter(egui::LayerId::new(egui::Order::Tooltip, egui::Id::unique("glissement")));
+    let visuals = ui.visuals();
+    let galley = painter.layout_no_wrap(text.into(), egui::FontId::default(), visuals.strong_text_color());
+    let rect = egui::Rect::from_min_size(pos + egui::vec2(14.0, 10.0), galley.size() + egui::vec2(12.0, 6.0));
+    painter.rect_filled(rect, 4.0, visuals.selection.bg_fill);
+    painter.galley(rect.min + egui::vec2(6.0, 3.0), galley, visuals.strong_text_color());
 }
 
 struct NodesEditor<'a> {
@@ -797,7 +816,7 @@ impl NodesEditor<'_> {
         for (i, node) in nodes.iter_mut().enumerate() {
             path.push(i);
             ui.push_id(i, |ui| {
-                if egui::DragAndDrop::payload::<DraggedNode>(ui.ctx()).is_some_and(|d| d.0 == *path) {
+                if egui::DragAndDrop::payload::<DraggedNodes>(ui.ctx()).is_some_and(|d| d.0.contains(path)) {
                     ui.multiply_opacity(0.4);
                 }
                 let inside = inside_selection(self.selection, path);
@@ -813,9 +832,19 @@ impl NodesEditor<'_> {
                             // Boutons resserrés, pour que l'étape tienne si possible sur une ligne.
                             let spacing = ui.spacing().item_spacing.x;
                             ui.spacing_mut().item_spacing.x = 3.0;
+                            // La poignée d'un élément coché entraîne toute la sélection.
+                            let dragged = if self.selection.contains(path) {
+                                outermost(self.selection)
+                            } else {
+                                vec![path.clone()]
+                            };
                             ui.add(egui::Label::new("☰").selectable(false).sense(egui::Sense::drag()))
-                                .on_hover_text("Glisser pour déplacer, y compris dans une répétition ou en dehors")
-                                .dnd_set_drag_payload(DraggedNode(path.clone()));
+                                .on_hover_text(if dragged.len() > 1 {
+                                    "Glisser pour déplacer toute la sélection, y compris dans une répétition ou en dehors"
+                                } else {
+                                    "Glisser pour déplacer, y compris dans une répétition ou en dehors"
+                                })
+                                .dnd_set_drag_payload(DraggedNodes(dragged));
                             // Dans une répétition cochée, tout l'est d'office.
                             let mut checked = inside || self.selection.contains(path);
                             if ui.add_enabled(!inside, egui::Checkbox::without_text(&mut checked)).changed() {
@@ -1230,7 +1259,7 @@ mod tests {
     fn move_node_everywhere() {
         let check = |from: &[usize], list: &[usize], index, expected: &str| {
             let mut nodes = nested();
-            move_node(&mut nodes, from, list, index);
+            move_nodes(&mut nodes, &[from.to_vec()], list, index);
             assert_eq!(outline(&nodes), expected, "{from:?} → {list:?}/{index}");
         };
         // Dans la même liste.
@@ -1252,6 +1281,83 @@ mod tests {
         check(&[9], &[], 0, "a [b c] d [e]");
         check(&[0], &[2], 0, "a [b c] d [e]");
         check(&[0], &[], 9, "a [b c] d [e]");
+    }
+
+    #[test]
+    fn move_several_nodes() {
+        let check = |paths: &[&[usize]], list: &[usize], index, expected: &str| {
+            let selection: Selection = paths.iter().map(|p| p.to_vec()).collect();
+            let mut nodes = nested();
+            move_nodes(&mut nodes, &outermost(&selection), list, index);
+            assert_eq!(outline(&nodes), expected, "{paths:?} → {list:?}/{index}");
+        };
+        // Plus bas, plus haut, et regroupés entre deux éléments déplacés.
+        check(&[&[0], &[1]], &[], 3, "d a [b c] [e]");
+        check(&[&[2], &[3]], &[], 0, "d [e] a [b c]");
+        check(&[&[0], &[2]], &[], 1, "a d [b c] [e]");
+        check(&[&[0], &[3]], &[], 3, "[b c] d a [e]");
+        // Dans une répétition que les retraits décalent.
+        check(&[&[0], &[2]], &[1], 1, "[b a d c] [e]");
+        check(&[&[0], &[1], &[2]], &[3], 1, "[e a [b c] d]");
+        // En dehors, et depuis plusieurs niveaux à la fois.
+        check(&[&[1, 0], &[1, 1]], &[], 4, "a [] d [e] b c");
+        check(&[&[0], &[1, 1], &[3, 0]], &[1], 1, "[b a c e] d []");
+        check(&[&[0], &[1, 0], &[2]], &[3], 0, "[c] [a b d e]");
+        // Le contenu d'une répétition sélectionnée la suit ; jamais dans elle-même.
+        check(&[&[1], &[1, 0], &[2]], &[], 0, "[b c] d a [e]");
+        check(&[&[0], &[1]], &[1], 0, "a [b c] d [e]");
+    }
+
+    #[test]
+    fn drag_selection() {
+        let robot = || Robot::new(vec![Workout { nodes: nested(), ..Workout::new("x") }], vec![]);
+        // Poignées à l'écran : a, [, b, c, d, [, e.
+        let below = egui::vec2(0.0, 8.0);
+
+        // Dans une répétition, en tirant n'importe quel élément coché ; une seule annulation.
+        let mut r = robot();
+        let h = r.handles();
+        r.check(0);
+        r.check(4);
+        r.drag(4, h[2] + below, vec![]);
+        assert_eq!(r.outline(), "[b a d c] [e]");
+        assert!(r.app.selection.is_empty());
+        r.undo();
+        assert_eq!(r.outline(), "a [b c] d [e]");
+
+        // En dehors, tout en haut.
+        r.check(2);
+        r.check(3);
+        r.drag(2, h[0] + egui::vec2(0.0, -40.0), vec![]);
+        assert_eq!(r.outline(), "b c a [] d [e]");
+
+        // Un élément non coché se déplace seul.
+        let mut r = robot();
+        r.check(0);
+        r.check(2);
+        r.drag(4, h[0] + egui::vec2(0.0, -8.0), vec![]);
+        assert_eq!(r.outline(), "d a [b c] [e]");
+
+        // L'étiquette annonce le nombre d'éléments ; lâcher ailleurs garde la sélection.
+        let mut r = robot();
+        r.check(0);
+        r.check(4);
+        r.frame(vec![egui::Event::PointerMoved(h[0])]);
+        let button = |pos, pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: Default::default(),
+        };
+        r.frame(vec![button(h[0], true)]);
+        r.frame(vec![egui::Event::PointerMoved(h[3])]);
+        let texts = r.frame(vec![]);
+        assert!(texts.iter().any(|(s, _)| s == "2 éléments"), "{texts:?}");
+        let outside = egui::pos2(50.0, h[3].y);
+        r.frame(vec![egui::Event::PointerMoved(outside)]);
+        r.frame(vec![button(outside, false)]);
+        assert_eq!(r.outline(), "a [b c] d [e]");
+        assert_eq!(r.app.selection.len(), 2);
     }
 
     #[test]
