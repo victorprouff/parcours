@@ -2,6 +2,7 @@ use crate::exercise::{CATALOG, Exercise};
 use crate::fit;
 use crate::history::{Gesture, History};
 use crate::model::{Duration, Intensity, Node, Repeat, Sport, Step, Target, Workout};
+use crate::routes_ui::RoutesTab;
 use crate::storage::{self, Library};
 use crate::update::{self, Release};
 use crate::watch::{self, WatchWorkout};
@@ -27,7 +28,15 @@ enum Deletion {
     Template(usize),
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum Tab {
+    Workouts,
+    Routes,
+}
+
 pub struct ParcoursApp {
+    tab: Tab,
+    routes: RoutesTab,
     lib: Library,
     selected: usize,
     status: String,
@@ -38,7 +47,7 @@ pub struct ParcoursApp {
     /// Étapes et répétitions cochées dans l'éditeur.
     selection: Selection,
     /// Annulation dans l'éditeur, pour l'entraînement ouvert.
-    history: History<egui::Id>,
+    history: History<Workout, egui::Id>,
     /// Entraînement auquel s'appliquent `selection` et `history` : son index et la taille de la
     /// bibliothèque, car une suppression décale les index.
     selection_key: (usize, usize),
@@ -56,6 +65,8 @@ impl ParcoursApp {
         let lib = storage::load();
         let saved_json = storage::to_json(&lib);
         let mut app = Self {
+            tab: Tab::Workouts,
+            routes: RoutesTab::new(storage::load_routes()),
             lib,
             selected: 0,
             status: String::new(),
@@ -470,46 +481,69 @@ impl ParcoursApp {
     }
 }
 
+/// Tient l'historique à jour et répond à Ctrl+Z, Ctrl+Maj+Z et Ctrl+Y (Cmd sur macOS), sauf si
+/// `blocked`. Renvoie vrai si le document a changé.
+/// À appeler avant l'éditeur, dont les champs de texte prendraient sinon ces touches.
+pub fn undo_redo<T: Clone + PartialEq>(
+    ctx: &egui::Context,
+    history: &mut History<T, egui::Id>,
+    document: &mut T,
+    blocked: bool,
+) -> bool {
+    let focused = ctx.memory(|m| m.focused()).filter(|_| ctx.text_edit_focused());
+    let (now, down, started) = ctx.input(|i| (i.time, i.pointer.any_down(), i.pointer.any_pressed()));
+    let gesture = match focused {
+        _ if down || started => Gesture::Pointer { started },
+        Some(id) => Gesture::Typing(id),
+        None => Gesture::None,
+    };
+    history.track(document, now, gesture);
+    if blocked {
+        return false;
+    }
+    use egui::{Key, Modifiers};
+    // Avec Maj d'abord : `consume_key` ignore les Maj en trop.
+    let (redo, undo) = ctx.input_mut(|i| {
+        let redo = i.consume_key(Modifiers::COMMAND | Modifiers::SHIFT, Key::Z) | i.consume_key(Modifiers::COMMAND, Key::Y);
+        (redo, i.consume_key(Modifiers::COMMAND, Key::Z))
+    });
+    // Pas au milieu d'un glissement, qui continuerait sur un autre état.
+    !down && ((undo && history.undo(document)) || (redo && history.redo(document)))
+}
+
 /// Champ du dossier d'export, qui garde sa propre annulation.
 fn export_dir_id() -> egui::Id {
     egui::Id::unique("dossier_export")
 }
 
 impl ParcoursApp {
-    /// Tient l'historique à jour et répond à Ctrl+Z, Ctrl+Maj+Z et Ctrl+Y (Cmd sur macOS).
-    /// À appeler avant l'éditeur, dont les champs de texte prendraient sinon ces touches.
     fn undo_redo(&mut self, ctx: &egui::Context) {
         let Some(w) = self.lib.workouts.get_mut(self.selected) else { return };
-        let focused = ctx.memory(|m| m.focused()).filter(|_| ctx.text_edit_focused());
-        let (now, down, started) = ctx.input(|i| (i.time, i.pointer.any_down(), i.pointer.any_pressed()));
-        let gesture = match focused {
-            _ if down || started => Gesture::Pointer { started },
-            Some(id) => Gesture::Typing(id),
-            None => Gesture::None,
-        };
-        self.history.track(w, now, gesture);
-
-        let dialog = self.confirm_delete.is_some() || self.confirm_replace.is_some();
-        if dialog || focused == Some(export_dir_id()) {
-            return;
-        }
-        use egui::{Key, Modifiers};
-        // Avec Maj d'abord : `consume_key` ignore les Maj en trop.
-        let (redo, undo) = ctx.input_mut(|i| {
-            let redo = i.consume_key(Modifiers::COMMAND | Modifiers::SHIFT, Key::Z) | i.consume_key(Modifiers::COMMAND, Key::Y);
-            (redo, i.consume_key(Modifiers::COMMAND, Key::Z))
-        });
-        // Pas au milieu d'un glissement, qui continuerait sur un autre état.
-        if down {
-            return;
-        }
-        if (undo && self.history.undo(w)) || (redo && self.history.redo(w)) {
+        let blocked = self.confirm_delete.is_some()
+            || self.confirm_replace.is_some()
+            || (ctx.text_edit_focused() && ctx.memory(|m| m.focused()) == Some(export_dir_id()));
+        if undo_redo(ctx, &mut self.history, w, blocked) {
             self.selection.clear();
         }
     }
 
     fn panels(&mut self, ui: &mut egui::Ui) {
         self.update_banner(ui);
+        egui::Panel::top("onglets").show(ui, |ui| {
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                ui.selectable_value(&mut self.tab, Tab::Workouts, "🏃 Séances");
+                ui.selectable_value(&mut self.tab, Tab::Routes, "🗺 Tracés");
+            });
+            ui.add_space(2.0);
+        });
+        match self.tab {
+            Tab::Workouts => self.workouts_tab(ui),
+            Tab::Routes => self.routes.show(ui, &mut self.lib.export_dir),
+        }
+    }
+
+    fn workouts_tab(&mut self, ui: &mut egui::Ui) {
         egui::Panel::bottom("export").show(ui, |ui| {
             ui.add_space(4.0);
             self.export_bar(ui);
@@ -547,6 +581,11 @@ impl eframe::App for ParcoursApp {
         if self.dirty_since.is_some() {
             ui.ctx().request_repaint_after(std::time::Duration::from_millis(500));
         }
+        self.routes.autosave(ui.ctx(), now);
+    }
+
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        self.routes.save_now();
     }
 }
 
@@ -1134,6 +1173,8 @@ mod tests {
     impl Robot {
         fn new(workouts: Vec<Workout>, templates: Vec<Workout>) -> Self {
             let app = ParcoursApp {
+                tab: Tab::Workouts,
+                routes: RoutesTab::offline(),
                 lib: Library { workouts, templates, export_dir: String::new() },
                 selected: 0,
                 status: String::new(),

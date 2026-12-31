@@ -41,13 +41,14 @@ const TARGET_OPEN: u8 = 2;
 
 const U32_INVALID: u32 = 0xFFFF_FFFF;
 
-const NAME_SIZE: usize = 32;
+pub const NAME_SIZE: usize = 32;
 
-enum Value {
+pub enum Value {
     Enum(u8),
     U8(u8),
     U16(u16),
     U32(u32),
+    I32(i32),
     U32z(u32),
     Str(String, usize),
 }
@@ -59,6 +60,7 @@ impl Value {
             Value::U8(_) => (0x02, 1),
             Value::U16(_) => (0x84, 2),
             Value::U32(_) => (0x86, 4),
+            Value::I32(_) => (0x85, 4),
             Value::U32z(_) => (0x8C, 4),
             Value::Str(_, size) => (0x07, *size as u8),
         }
@@ -69,6 +71,7 @@ impl Value {
             Value::Enum(v) | Value::U8(v) => out.push(*v),
             Value::U16(v) => out.extend_from_slice(&v.to_le_bytes()),
             Value::U32(v) | Value::U32z(v) => out.extend_from_slice(&v.to_le_bytes()),
+            Value::I32(v) => out.extend_from_slice(&v.to_le_bytes()),
             Value::Str(s, size) => {
                 let bytes = truncate_utf8(s, size - 1);
                 out.extend_from_slice(bytes);
@@ -104,14 +107,23 @@ pub fn crc16(data: &[u8]) -> u16 {
 }
 
 #[derive(Default)]
-struct FitWriter {
+pub struct FitWriter {
     records: Vec<u8>,
+    /// Dernière définition écrite.
+    definition: Vec<u8>,
 }
 
 impl FitWriter {
     /// Écrit un message de définition (type local 0) suivi du message de données.
-    fn message(&mut self, global: u16, fields: &[(u8, Value)]) {
-        let r = &mut self.records;
+    pub fn message(&mut self, global: u16, fields: &[(u8, Value)]) {
+        self.definition.clear();
+        self.repeated(global, fields);
+    }
+
+    /// Comme `message`, mais n'écrit la définition que si elle change : pour les longues suites
+    /// de messages identiques.
+    pub fn repeated(&mut self, global: u16, fields: &[(u8, Value)]) {
+        let mut r = Vec::new();
         r.extend_from_slice(&[0x40, 0, 0]); // en-tête définition, réservé, little endian
         r.extend_from_slice(&global.to_le_bytes());
         r.push(fields.len() as u8);
@@ -119,13 +131,36 @@ impl FitWriter {
             let (base, size) = value.base_type();
             r.extend_from_slice(&[*num, size, base]);
         }
+        if r != self.definition {
+            self.records.extend_from_slice(&r);
+            self.definition = r;
+        }
+        let r = &mut self.records;
         r.push(0x00); // en-tête données, type local 0
         for (_, value) in fields {
             value.write(r);
         }
     }
 
-    fn finish(self) -> Vec<u8> {
+    /// Écrit l'identité du fichier et renvoie sa date de création (époque FIT).
+    pub fn file_header(&mut self, file_type: u8, created: SystemTime) -> u32 {
+        let unix = created.duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+        let fit_time = unix.saturating_sub(FIT_EPOCH_OFFSET) as u32;
+        self.message(
+            MESG_FILE_ID,
+            &[
+                (0, Value::Enum(file_type)),
+                (1, Value::U16(MANUFACTURER_GARMIN)),
+                (2, Value::U16(PRODUCT_CONNECT)),
+                (3, Value::U32z(fit_time.max(1))),
+                (4, Value::U32(fit_time)),
+            ],
+        );
+        self.message(MESG_FILE_CREATOR, &[(0, Value::U16(SOFTWARE_VERSION)), (1, Value::U8(0))]);
+        fit_time
+    }
+
+    pub fn finish(self) -> Vec<u8> {
         let mut out = Vec::with_capacity(self.records.len() + 16);
         out.push(14);
         out.push(PROTOCOL_VERSION);
@@ -248,9 +283,6 @@ fn exercise_titles(steps: &[FlatStep]) -> Vec<(Exercise, String)> {
 }
 
 pub fn encode_workout(workout: &Workout, created: SystemTime) -> Vec<u8> {
-    let unix = created.duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
-    let fit_time = unix.saturating_sub(FIT_EPOCH_OFFSET) as u32;
-
     let mut steps = Vec::new();
     flatten(&workout.nodes, &mut steps);
 
@@ -260,17 +292,7 @@ pub fn encode_workout(workout: &Workout, created: SystemTime) -> Vec<u8> {
     };
 
     let mut w = FitWriter::default();
-    w.message(
-        MESG_FILE_ID,
-        &[
-            (0, Value::Enum(FILE_TYPE_WORKOUT)),
-            (1, Value::U16(MANUFACTURER_GARMIN)),
-            (2, Value::U16(PRODUCT_CONNECT)),
-            (3, Value::U32z(fit_time.max(1))),
-            (4, Value::U32(fit_time)),
-        ],
-    );
-    w.message(MESG_FILE_CREATOR, &[(0, Value::U16(SOFTWARE_VERSION)), (1, Value::U8(0))]);
+    w.file_header(FILE_TYPE_WORKOUT, created);
     w.message(
         MESG_WORKOUT,
         &[
@@ -303,13 +325,15 @@ pub fn encode_workout(workout: &Workout, created: SystemTime) -> Vec<u8> {
 
 /// Nom de fichier sûr dérivé du nom de l'entraînement.
 pub fn file_name(workout: &Workout) -> String {
-    let base: String = workout
-        .name
-        .chars()
-        .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' })
-        .collect();
+    format!("{}.fit", safe_name(&workout.name).unwrap_or("entrainement".into()))
+}
+
+/// Remplace ce que la montre pourrait refuser dans un nom de fichier. `None` s'il ne reste rien.
+pub fn safe_name(name: &str) -> Option<String> {
+    let base: String =
+        name.chars().map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' }).collect();
     let base = base.trim_matches('_');
-    format!("{}.fit", if base.is_empty() { "entrainement" } else { base })
+    (!base.is_empty()).then(|| base.to_string())
 }
 
 #[cfg(test)]

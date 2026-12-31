@@ -1,6 +1,8 @@
-//! Sauvegarde locale (JSON) et détection de la montre.
+//! Sauvegarde locale (JSON) des entraînements et des tracés, et détection de la montre.
 
+use crate::course::{Turn, Turns};
 use crate::model::Workout;
+use crate::route::{LegKey, Legs, Point, Route};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
@@ -25,8 +27,76 @@ impl Default for Library {
     }
 }
 
+fn data_path(name: &str) -> Option<PathBuf> {
+    Some(dirs::data_dir()?.join("parcours").join(name))
+}
+
 fn library_path() -> Option<PathBuf> {
-    Some(dirs::data_dir()?.join("parcours").join("bibliotheque.json"))
+    data_path("bibliotheque.json")
+}
+
+/// Contenu de `traces.json`, à part de la bibliothèque car bien plus volumineux.
+#[derive(Serialize, Deserialize, Default)]
+pub struct RoutesFile {
+    pub routes: Vec<Route>,
+    /// Tronçons calculés : les tracés restent lisibles hors ligne.
+    legs: Vec<(LegKey, Vec<Point>)>,
+    /// Absents des fichiers de la première version de l'onglet : ils seront redemandés.
+    #[serde(default)]
+    turns: Vec<(LegKey, Vec<Turn>)>,
+    /// Dernière vue de la carte : longitude, latitude, zoom.
+    pub view: Option<(f64, f64, f64)>,
+}
+
+impl RoutesFile {
+    /// Ne garde que les tronçons qui servent encore.
+    pub fn new(routes: &[Route], legs: &Legs, turns: &Turns, view: Option<(f64, f64, f64)>) -> Self {
+        let used: std::collections::HashSet<LegKey> = routes.iter().flat_map(Route::leg_keys).collect();
+        let turns = used.iter().filter_map(|k| Some((*k, turns.get(k)?.clone()))).collect();
+        let legs = used.into_iter().filter_map(|k| Some((k, legs.get(&k)?.clone()))).collect();
+        Self { routes: routes.to_vec(), legs, turns, view }
+    }
+
+    pub fn turns(&mut self) -> Turns {
+        std::mem::take(&mut self.turns).into_iter().collect()
+    }
+
+    pub fn legs(&mut self) -> Legs {
+        std::mem::take(&mut self.legs).into_iter().collect()
+    }
+}
+
+pub fn load_routes() -> RoutesFile {
+    data_path("traces.json").map(|p| read_routes(&p)).unwrap_or_default()
+}
+
+fn read_routes(path: &Path) -> RoutesFile {
+    let Ok(text) = std::fs::read_to_string(path) else { return RoutesFile::default() };
+    serde_json::from_str(&text).unwrap_or_else(|_| {
+        // Fichier illisible : on le met de côté au lieu de l'écraser à la prochaine sauvegarde.
+        let _ = std::fs::rename(path, path.with_extension("json.illisible"));
+        RoutesFile::default()
+    })
+}
+
+pub fn save_routes(file: &RoutesFile) -> std::io::Result<()> {
+    let path = data_path("traces.json").ok_or_else(|| std::io::Error::other("dossier de données introuvable"))?;
+    write_routes(&path, file)
+}
+
+fn write_routes(path: &Path, file: &RoutesFile) -> std::io::Result<()> {
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    // Par un fichier temporaire : une coupure en pleine écriture ne perd pas les tracés.
+    let temp = path.with_extension("json.tmp");
+    std::fs::write(&temp, serde_json::to_vec(file)?)?;
+    std::fs::rename(temp, path)
+}
+
+/// Dossier où garder les images de carte déjà téléchargées.
+pub fn tiles_cache() -> Option<PathBuf> {
+    Some(dirs::cache_dir()?.join("parcours").join("cartes"))
 }
 
 pub fn load() -> Library {
@@ -97,6 +167,35 @@ mod tests {
         assert_eq!(old.templates, vec![Workout::trail_strength()]);
         let emptied: Library = serde_json::from_str(r#"{"workouts":[],"templates":[],"export_dir":""}"#).unwrap();
         assert!(emptied.templates.is_empty());
+    }
+
+    #[test]
+    fn routes_roundtrip() {
+        use crate::route::{LegKind, Pos};
+        let dir = std::env::temp_dir().join(format!("parcours-traces-{}", std::process::id()));
+        let path = dir.join("traces.json");
+        let mut route = Route::new("Forêt");
+        route.push(Pos::new(2.600001, 48.4), LegKind::Trail);
+        route.push(Pos::new(2.61, 48.41), LegKind::Trail);
+        let point = Point { pos: Pos::new(2.600001, 48.4), ele: Some(122.51) };
+        let unused = LegKey { kind: LegKind::Straight, ..route.leg(1) };
+        let legs = Legs::from([(route.leg(1), vec![point]), (unused, vec![point])]);
+        write_routes(&path, &RoutesFile::new(std::slice::from_ref(&route), &legs, &Turns::new(), Some((2.6, 48.4, 14.0)))).unwrap();
+        let mut read = read_routes(&path);
+        assert_eq!(read.routes, [route.clone()]);
+        assert_eq!(read.view, Some((2.6, 48.4, 14.0)));
+        assert_eq!(read.legs(), Legs::from([(route.leg(1), vec![point])]), "le tronçon inutile est oublié");
+
+        // Fichier d'avant les virages.
+        let text = std::fs::read_to_string(&path).unwrap().replace(r#""turns":[],"#, "");
+        assert!(!text.contains("turns"));
+        std::fs::write(&path, text).unwrap();
+        assert_eq!(read_routes(&path).routes.len(), 1);
+
+        std::fs::write(&path, "abîmé").unwrap();
+        assert!(read_routes(&path).routes.is_empty());
+        assert!(dir.join("traces.json.illisible").exists());
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

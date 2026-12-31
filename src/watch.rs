@@ -83,7 +83,7 @@ pub struct Decoded {
     pub lossy: bool,
 }
 
-fn num(v: &Value) -> Option<f64> {
+pub fn num(v: &Value) -> Option<f64> {
     Some(match *v {
         Value::Byte(x) | Value::Enum(x) | Value::UInt8(x) | Value::UInt8z(x) => x as f64,
         Value::SInt8(x) => x as f64,
