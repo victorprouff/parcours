@@ -2,11 +2,14 @@
 
 Petit logiciel de bureau (Rust + egui) pour créer des entraînements de course à pied
 et de musculation au poids du corps, et les déposer directement sur une montre Garmin
-(testé avec une Instinct 2 Solar), sans passer par Garmin Connect.
+(testé avec une Instinct 2 Solar), sans passer par Garmin Connect. Il permet aussi de
+dessiner des tracés sur une carte, avec leur dénivelé, et de les exporter en GPX.
 
 ![Aperçu](docs/apercu.png)
 
 ## Fonctionnalités
+
+### Séances
 
 - Étapes : échauffement, course, récupération, repos, retour au calme.
 - Durée : temps, distance ou bouton Lap.
@@ -23,6 +26,24 @@ et de musculation au poids du corps, et les déposer directement sur une montre 
 - Export au format FIT « workout ».
 - Panneau « Sur la montre » : liste des entraînements présents sur la montre,
   modification (l'ancienne version est remplacée à l'export) et suppression.
+
+### Tracés
+
+![Onglet Tracés](docs/traces.png)
+
+- Carte Plan IGN ou OpenTopoMap, avec recherche de lieux (en France).
+- Clic pour ajouter un point : le tracé suit les chemins, ou va en ligne droite.
+  Glisser un point ou le tracé pour l'ajuster, clic droit sur un point pour le supprimer.
+- Cliquer sur un point existant y fait repasser (boucle, aller-retour).
+- Profil d'altitude lié à la carte : distance, altitude et pente sous la souris.
+- Distance, D+, D− et durée estimée (100 m de montée comptent comme 1 km de plat).
+- Import et export `.gpx`, annuler / rétablir.
+- Sauvegarde automatique (`<données utilisateur>/parcours/traces.json`).
+
+Cet onglet a besoin d'Internet pour la carte et pour calculer un nouveau tronçon. Les points
+du tracé sont envoyés à [BRouter](https://brouter.de) (chemins, données OpenStreetMap) et à
+l'[IGN](https://geoservices.ign.fr) (altitudes). Hors de France, les altitudes sont celles
+de BRouter, moins précises.
 
 ## Installation
 
@@ -57,6 +78,8 @@ et installe. Sur macOS : `packaging/macos/build-app.sh` construit
 
 ## Utilisation
 
+Pour une séance :
+
 1. Branche la montre (elle apparaît comme une clé USB).
 2. Clique sur **Détecter la montre** (ou saisis le chemin `…/GARMIN/NewFiles`).
 3. Clique sur **Exporter en .fit**, puis éjecte la montre : elle importe le fichier
@@ -84,7 +107,12 @@ l'application macOS (Intel et Apple Silicon), et les attache à une Release GitH
   (la montre ignore les autres).
 - `src/watch.rs` : lecture des entraînements présents sur la montre.
 - `src/storage.rs` : sauvegarde JSON, détection de la montre, export.
-- `src/history.rs` : historique d'annulation de l'éditeur.
-- `src/app.rs` : interface.
+- `src/history.rs` : historique d'annulation des éditeurs.
+- `src/app.rs` : fenêtre et onglet « Séances ».
+- `src/routes_ui.rs` : onglet « Tracés » (carte et profil).
+- `src/route.rs` : modèle de tracé, distance et dénivelé.
+- `src/geo.rs` : services en ligne (chemins, altitudes, lieux) ; `cargo test -- --ignored`
+  les interroge pour de vrai.
+- `src/gpx.rs` : lecture et écriture GPX.
 - `packaging/` : installation Linux et paquet macOS ; `assets/` : icône.
 - `examples/dump.rs` : affiche le contenu d'un fichier `.fit` (`cargo run --example dump -- fichier.fit`).

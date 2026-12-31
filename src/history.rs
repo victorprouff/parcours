@@ -1,4 +1,4 @@
-//! Historique d'annulation de l'entraînement ouvert dans l'éditeur.
+//! Historique d'annulation du document (entraînement ou tracé) ouvert dans un éditeur.
 
 use crate::model::Workout;
 use std::path::Path;
@@ -8,7 +8,7 @@ const MAX_UNDOS: usize = 100;
 /// Au-delà de cette pause (en secondes), la suite d'une saisie forme une nouvelle étape.
 const TYPING_PAUSE: f64 = 1.0;
 
-/// Geste en cours, qui peut modifier l'entraînement sur plusieurs images.
+/// Geste en cours, qui peut modifier le document sur plusieurs images.
 #[derive(Clone, Copy, PartialEq)]
 pub enum Gesture<Id> {
     None,
@@ -18,26 +18,26 @@ pub enum Gesture<Id> {
     Typing(Id),
 }
 
-pub struct History<Id> {
-    undos: Vec<Workout>,
-    redos: Vec<Workout>,
+pub struct History<T, Id> {
+    undos: Vec<T>,
+    redos: Vec<T>,
     /// Dernier état enregistré : les changements suivants forment l'étape en cours.
-    /// `None` tant que l'éditeur n'a pas affiché l'entraînement ou l'état rétabli : il
+    /// `None` tant que l'éditeur n'a pas affiché le document ou l'état rétabli : il
     /// peut corriger des valeurs hors limites, ce qui n'est pas une action à annuler.
-    current: Option<Workout>,
+    current: Option<T>,
     /// Dernier état observé et date de son dernier changement.
-    seen: Option<(Workout, f64)>,
+    seen: Option<(T, f64)>,
     typing: Option<Id>,
 }
 
-impl<Id: Copy + PartialEq> History<Id> {
+impl<T: Clone + PartialEq, Id: Copy + PartialEq> History<T, Id> {
     pub fn new() -> Self {
         Self { undos: Vec::new(), redos: Vec::new(), current: None, seen: None, typing: None }
     }
 
     /// À appeler à chaque image, avant d'afficher l'éditeur : enregistre l'étape en cours
     /// si le geste qui l'a produite est terminé.
-    pub fn track(&mut self, w: &Workout, now: f64, gesture: Gesture<Id>) {
+    pub fn track(&mut self, w: &T, now: f64, gesture: Gesture<Id>) {
         let typing = match gesture {
             Gesture::Typing(id) => Some(id),
             _ => None,
@@ -69,7 +69,7 @@ impl<Id: Copy + PartialEq> History<Id> {
         }
     }
 
-    fn commit(&mut self, w: &Workout) {
+    fn commit(&mut self, w: &T) {
         self.seen = None;
         if self.current.as_ref() == Some(w) {
             return;
@@ -84,7 +84,7 @@ impl<Id: Copy + PartialEq> History<Id> {
     }
 
     /// Revient à l'étape précédente. Renvoie faux s'il n'y a rien à annuler.
-    pub fn undo(&mut self, w: &mut Workout) -> bool {
+    pub fn undo(&mut self, w: &mut T) -> bool {
         self.commit(w);
         let Some(old) = self.undos.pop() else { return false };
         self.redos.push(std::mem::replace(w, old));
@@ -93,14 +93,16 @@ impl<Id: Copy + PartialEq> History<Id> {
     }
 
     /// Refait la dernière étape annulée. Renvoie faux s'il n'y en a pas.
-    pub fn redo(&mut self, w: &mut Workout) -> bool {
+    pub fn redo(&mut self, w: &mut T) -> bool {
         self.commit(w);
         let Some(next) = self.redos.pop() else { return false };
         self.undos.push(std::mem::replace(w, next));
         self.current = None;
         true
     }
+}
 
+impl<Id> History<Workout, Id> {
     /// Oublie le lien vers un fichier retiré de la montre, pour qu'annuler ne le rétablisse pas.
     pub fn forget_watch_file(&mut self, path: &Path) {
         let seen = self.seen.iter_mut().map(|(w, _)| w);
