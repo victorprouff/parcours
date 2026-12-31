@@ -74,15 +74,32 @@ Télécharge l'archive de ton système depuis la page
 
 ### Linux
 
-```bash
-tar xzf parcours-*-linux-x86_64.tar.gz
-cd parcours-*-linux-x86_64
-./install.sh
-```
+Trois formats au choix, pour processeurs x86_64 :
 
-Parcours apparaît ensuite dans le menu des applications. L'installation se fait
-dans ton dossier personnel (`~/.local`), sans droits administrateur.
-Pour désinstaller : `./install.sh --desinstaller` (ta bibliothèque est conservée).
+- **Debian, Ubuntu, Mint, Pop!_OS** : télécharge `parcours_*_amd64.deb`, puis
+  `sudo apt install ./parcours_*_amd64.deb` (ou double-clique dessus).
+  Si tu avais installé Parcours avec `install.sh`, lance d'abord
+  `./install.sh --desinstaller` : sinon l'ancienne version reste celle du menu.
+- **Toutes distributions, sans installation** : télécharge `Parcours-*-x86_64.AppImage`,
+  rends-le exécutable (`chmod +x Parcours-*.AppImage`) et lance-le.
+- **Toutes distributions, dans ton dossier personnel** (`~/.local`, sans droits administrateur) :
+
+  ```bash
+  tar xzf parcours-*-linux-x86_64.tar.gz
+  cd parcours-*-linux-x86_64
+  ./install.sh
+  ```
+
+  Pour désinstaller : `./install.sh --desinstaller` (ta bibliothèque est conservée).
+
+Il faut une distribution de 2022 ou plus récente (glibc 2.35).
+
+### Windows
+
+Décompresse `Parcours-*-windows-x86_64.zip` et lance **Parcours.exe** : il n'y a rien à
+installer. Au premier lancement, Windows peut afficher un avertissement, car
+l'application n'est pas signée : clique sur **Informations complémentaires**, puis
+**Exécuter quand même**.
 
 ### macOS
 
@@ -96,7 +113,9 @@ Pour désinstaller : `./install.sh --desinstaller` (ta bibliothèque est conserv
 
 Il faut [Rust](https://rustup.rs). Sur Linux : `packaging/linux/install.sh` compile
 et installe. Sur macOS : `packaging/macos/build-app.sh` construit
-`target/macos/Parcours.app`, à glisser dans Applications.
+`target/macos/Parcours.app`, à glisser dans Applications. Sur Windows : `cargo build --release`
+produit `target\release\parcours.exe`. Pour le `.deb` et l'AppImage :
+`packaging/linux/build-paquets.sh`.
 
 ## Utilisation
 
@@ -135,8 +154,9 @@ git tag v0.1.0
 git push origin v0.1.0
 ```
 
-Le workflow `.github/workflows/publication.yml` construit l'archive Linux et
-l'application macOS (Intel et Apple Silicon), et les attache à une Release GitHub.
+Le workflow `.github/workflows/publication.yml` construit les paquets Linux
+(archive, `.deb`, AppImage), l'application macOS (Intel et Apple Silicon) et celle de
+Windows, et les attache à une Release GitHub.
 
 ## Structure
 
@@ -157,5 +177,13 @@ l'application macOS (Intel et Apple Silicon), et les attache à une Release GitH
   les interroge pour de vrai.
 - `src/gpx.rs` : lecture et écriture GPX.
 - `src/course.rs` : repères et fichier FIT « course » pour la montre.
-- `packaging/` : installation Linux et paquet macOS ; `assets/` : icône.
+- `packaging/` : installation et paquets Linux, paquet macOS ; `assets/` : icône.
+- `build.rs` : icône et version de l'exécutable Windows.
 - `examples/dump.rs` : affiche le contenu d'un fichier `.fit` (`cargo run --example dump -- fichier.fit`).
+
+## Licence
+
+Copyright © 2026 Victor Prouff
+
+Parcours est un logiciel libre, distribué sous [licence GPL](LICENSE), version 3 ou (à ton
+choix) toute version ultérieure, sans aucune garantie.

@@ -1,5 +1,6 @@
 # Publie une version : `git tag v0.1.0 && git push origin v0.1.0`.
-# Construit l'archive Linux et l'application macOS, puis les attache à une Release GitHub.
+# Construit les paquets Linux (archive, .deb, AppImage), l'application macOS et celle de Windows,
+# puis les attache à une Release GitHub.
 name: Publication
 
 on:
@@ -47,11 +48,34 @@ jobs:
           cp target/release/parcours "$dir/"
           cp packaging/linux/install.sh packaging/linux/parcours.desktop "$dir/"
           cp assets/icon.png "$dir/parcours.png"
+          cp LICENSE "$dir/"
           tar czf "$dir.tar.gz" "$dir"
+      - name: Outils AppImage
+        # Versions fixées et vérifiées : ce code se retrouve dans ce qu'on distribue.
+        run: |
+          base=https://github.com/AppImage
+          curl -fsSL -o "$RUNNER_TEMP/appimagetool" "$base/appimagetool/releases/download/1.9.1/appimagetool-x86_64.AppImage"
+          curl -fsSL -o "$RUNNER_TEMP/runtime" "$base/type2-runtime/releases/download/20251108/runtime-x86_64"
+          sha256sum -c - <<FIN
+          ed4ce84f0d9caff66f50bcca6ff6f35aae54ce8135408b3fa33abfc3cb384eb0  $RUNNER_TEMP/appimagetool
+          2fca8b443c92510f1483a883f60061ad09b46b978b2631c807cd873a47ec260d  $RUNNER_TEMP/runtime
+          FIN
+          chmod +x "$RUNNER_TEMP/appimagetool"
+      - name: .deb et AppImage
+        run: APPIMAGETOOL="$RUNNER_TEMP/appimagetool" RUNTIME="$RUNNER_TEMP/runtime" packaging/linux/build-paquets.sh
+      - name: Le .deb s'installe
+        run: |
+          sudo apt-get install -y ./target/paquets/*.deb
+          test -x /usr/bin/parcours
+      - name: Rassembler
+        run: mv target/paquets/*.deb target/paquets/*.AppImage .
       - uses: actions/upload-artifact@v7
         with:
           name: linux
-          path: parcours-*.tar.gz
+          path: |
+            parcours-*.tar.gz
+            parcours_*.deb
+            Parcours-*.AppImage
 
   macos:
     needs: version
@@ -72,8 +96,32 @@ jobs:
           name: macos
           path: Parcours-*.zip
 
+  windows:
+    needs: version
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Tests
+        run: cargo test
+      - name: Compilation
+        run: cargo build --release
+      - name: Archive
+        shell: bash
+        run: |
+          version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+          dir=Parcours-$version-windows-x86_64
+          mkdir "$dir"
+          cp target/release/parcours.exe "$dir/Parcours.exe"
+          cp LICENSE "$dir/LICENSE.txt"
+          7z a "$dir.zip" "$dir"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: windows
+          path: Parcours-*.zip
+
   release:
-    needs: [linux, macos]
+    needs: [linux, macos, windows]
     if: startsWith(github.ref, 'refs/tags/')
     runs-on: ubuntu-latest
     steps:
@@ -84,5 +132,7 @@ jobs:
         with:
           files: |
             parcours-*.tar.gz
+            parcours_*.deb
+            Parcours-*.AppImage
             Parcours-*.zip
           generate_release_notes: true
