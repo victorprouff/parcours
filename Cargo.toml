@@ -1,6 +1,6 @@
 [package]
 name = "parcours"
-version = "0.4.2"
+version = "0.4.3"
 edition = "2024"
 description = "Entraînements et tracés pour montres Garmin"
 license = "GPL-3.0-or-later"
