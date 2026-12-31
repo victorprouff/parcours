@@ -62,8 +62,9 @@ pub struct ParcoursApp {
 
 impl ParcoursApp {
     pub fn new(ctx: &egui::Context) -> Self {
-        let lib = storage::load();
+        let mut lib = storage::load();
         let saved_json = storage::to_json(&lib);
+        lib.identify();
         let mut app = Self {
             tab: Tab::Workouts,
             routes: RoutesTab::new(storage::load_routes()),
@@ -113,14 +114,18 @@ impl ParcoursApp {
     }
 
     fn export_selected(&mut self) {
-        let Some(w) = self.lib.workouts.get_mut(self.selected) else { return };
+        self.status = self.export_workout(self.selected);
+    }
+
+    /// Exporte un entraînement et renvoie le message à afficher.
+    fn export_workout(&mut self, i: usize) -> String {
+        let Some(w) = self.lib.workouts.get_mut(i) else { return String::new() };
         if self.lib.export_dir.trim().is_empty() {
-            self.status = "Choisis d'abord un dossier d'export (ou « Détecter la montre »).".into();
-            return;
+            return "Choisis d'abord un dossier d'export (ou « Détecter la montre »).".into();
         }
         let bytes = fit::encode_workout(w, std::time::SystemTime::now());
         let dir = PathBuf::from(self.lib.export_dir.trim());
-        self.status = match storage::export(&dir, &fit::file_name(w), &bytes) {
+        let message = match storage::export(&dir, &fit::file_name(w), &bytes) {
             Ok(p) => {
                 let mut msg = format!("Exporté : {}. Débranche la montre pour qu'elle l'importe.", p.display());
                 // Modification d'un entraînement de la montre : on retire l'ancienne version.
@@ -139,6 +144,7 @@ impl ParcoursApp {
             Err(e) => format!("Échec de l'export : {e}"),
         };
         self.refresh_watch();
+        message
     }
 
     /// Copie un entraînement de la montre dans la bibliothèque pour le modifier.
@@ -147,8 +153,7 @@ impl ParcoursApp {
         let Some(workout) = item.workout.clone() else { return };
         let linked = self.lib.workouts.iter().position(|w| w.watch_file.as_deref() == Some(item.path.as_path()));
         self.selected = linked.unwrap_or_else(|| {
-            self.lib.workouts.push(workout);
-            self.lib.workouts.len() - 1
+            self.lib.add(workout)
         });
         self.status = format!(
             "« {} » est ouvert dans l'éditeur : à l'export, il remplacera la version de la montre.",
@@ -270,7 +275,7 @@ impl ParcoursApp {
             self.status = "Donne d'abord un nom à l'entraînement : ce sera celui du modèle.".into();
             return;
         }
-        let template = Workout { name, watch_file: None, ..w.clone() };
+        let template = Workout { id: 0, name, watch_file: None, ..w.clone() };
         match self.lib.templates.iter().find(|t| t.name == template.name) {
             Some(same) if *same == template => {
                 self.status = format!("Le modèle « {} » est déjà à jour.", template.name);
@@ -337,8 +342,7 @@ impl ParcoursApp {
 
     /// Ajoute un entraînement à la bibliothèque et l'ouvre.
     fn add_workout(&mut self, w: Workout) {
-        self.lib.workouts.push(w);
-        self.selected = self.lib.workouts.len() - 1;
+        self.selected = self.lib.add(w);
     }
 
     fn delete_dialog(&mut self, ctx: &egui::Context) {
@@ -539,7 +543,15 @@ impl ParcoursApp {
         });
         match self.tab {
             Tab::Workouts => self.workouts_tab(ui),
-            Tab::Routes => self.routes.show(ui, &mut self.lib.export_dir),
+            Tab::Routes => {
+                // Le tracé vient d'être envoyé : sa séance l'accompagne.
+                if let Some(id) = self.routes.show(ui, &mut self.lib)
+                    && let Some(i) = self.lib.workouts.iter().position(|w| w.id == id)
+                {
+                    let message = self.export_workout(i);
+                    self.routes.workout_sent(&message);
+                }
+            }
         }
     }
 
@@ -558,15 +570,27 @@ impl ParcoursApp {
             self.history = History::new();
         }
         self.undo_redo(ui.ctx());
-        let mut save_template = false;
+        let mut action = None;
+        let routes = &self.routes;
         egui::CentralPanel::default().show(ui, |ui| match self.lib.workouts.get_mut(self.selected) {
-            Some(w) => save_template = workout_editor(ui, w, &mut self.selection),
+            Some(w) => action = workout_editor(ui, w, &mut self.selection, routes.for_workout(w.id)),
             None => {
                 ui.label("Crée un entraînement avec « + Course », « + Muscu » ou un modèle.");
             }
         });
-        if save_template {
-            self.save_as_template();
+        match action {
+            Some(EditorAction::SaveTemplate) => self.save_as_template(),
+            Some(EditorAction::CreateRoute) => {
+                if let Some(w) = self.lib.workouts.get(self.selected) {
+                    self.routes.generate_for(w);
+                    self.tab = Tab::Routes;
+                }
+            }
+            Some(EditorAction::ShowRoute(i)) => {
+                self.routes.open(i);
+                self.tab = Tab::Routes;
+            }
+            None => {}
         }
         self.replace_dialog(&ui.ctx().clone());
         self.delete_dialog(&ui.ctx().clone());
@@ -592,16 +616,47 @@ impl eframe::App for ParcoursApp {
 // ---------------------------------------------------------------------------
 // Éditeur
 
-/// Renvoie vrai si l'utilisateur demande à enregistrer l'entraînement comme modèle.
-fn workout_editor(ui: &mut egui::Ui, w: &mut Workout, selection: &mut Selection) -> bool {
-    let mut save_template = false;
+/// Ce que l'utilisateur demande depuis l'éditeur.
+enum EditorAction {
+    SaveTemplate,
+    CreateRoute,
+    /// Index du tracé.
+    ShowRoute(usize),
+}
+
+/// `route` : tracé déjà associé à cet entraînement.
+fn workout_editor(
+    ui: &mut egui::Ui,
+    w: &mut Workout,
+    selection: &mut Selection,
+    route: Option<usize>,
+) -> Option<EditorAction> {
+    let mut action = None;
     ui.horizontal(|ui| {
         ui.label("Nom :");
         ui.add(egui::TextEdit::singleline(&mut w.name).desired_width(300.0));
-        save_template = ui
+        if ui
             .button("Enregistrer comme modèle")
             .on_hover_text("Pour recréer cet entraînement depuis le menu « Modèles »")
-            .clicked();
+            .clicked()
+        {
+            action = Some(EditorAction::SaveTemplate);
+        }
+        if w.sport != Sport::Running {
+            return;
+        }
+        if let Some(i) = route
+            && ui.button("Voir son tracé").clicked()
+        {
+            action = Some(EditorAction::ShowRoute(i));
+        }
+        if ui
+            .add_enabled(!w.nodes.is_empty(), egui::Button::new("Créer un tracé"))
+            .on_hover_text("Cherche une boucle qui dure le temps de cette séance, avec le dénivelé de ton choix")
+            .clicked()
+        {
+            action = Some(EditorAction::CreateRoute);
+        }
     });
     ui.label(summary_text(w));
     let mut unlink = false;
@@ -624,7 +679,7 @@ fn workout_editor(ui: &mut egui::Ui, w: &mut Workout, selection: &mut Selection)
             selection.clear();
         }
     });
-    save_template
+    action
 }
 
 /// Chemins des éléments cochés (voir `DraggedNodes`). Vidée dès que l'ordre des éléments
@@ -1745,7 +1800,7 @@ mod tests {
         assert_eq!(r.app.lib.templates, vec![Workout::example()]);
         r.click("Enregistrer comme modèle");
         r.click("Remplacer");
-        assert_eq!(r.app.lib.templates, vec![r.app.lib.workouts[1].clone()]);
+        assert_eq!(r.app.lib.templates, vec![Workout { id: 0, ..r.app.lib.workouts[1].clone() }]);
 
         // Suppression confirmée ; les entraînements restent.
         r.click("Modèles ⏷");
@@ -1765,5 +1820,28 @@ mod tests {
         r.app.lib.workouts[0].name = "Seuil".into();
         r.app.save_as_template();
         assert_eq!(r.app.lib.templates[0].watch_file, None);
+    }
+
+    /// De la séance au tracé, puis les deux sur la montre.
+    #[test]
+    fn workout_and_route_sent_together() {
+        let base = std::env::temp_dir().join(format!("parcours-duo-{}", std::process::id()));
+        std::fs::create_dir_all(base.join("GARMIN")).unwrap();
+        let mut r = Robot::new(vec![Workout::example()], vec![]);
+        r.app.lib.identify();
+        r.app.lib.export_dir = base.join("GARMIN/NewFiles").display().to_string();
+        r.click("Créer un tracé");
+        assert!(r.app.tab == Tab::Routes);
+        r.click("Fermer");
+        let id = r.app.lib.workouts[0].id;
+        r.app.routes.add_test_route("Sortie", Some(id));
+        r.click("Envoyer séance et tracé");
+        let mut names = watch::pending(&base.join("GARMIN/NewFiles"));
+        names.sort();
+        assert_eq!(names, ["Fractionn__10x400.fit", "Trace_Sortie.fit"]);
+        r.click("🏃 Séances");
+        r.click("Voir son tracé");
+        assert!(r.app.tab == Tab::Routes);
+        std::fs::remove_dir_all(&base).unwrap();
     }
 }

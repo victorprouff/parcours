@@ -35,9 +35,13 @@ dessiner des tracés sur une carte, avec leur dénivelé, et de les exporter en 
 - Clic pour ajouter un point : le tracé suit les chemins, ou va en ligne droite.
   Glisser un point ou le tracé pour l'ajuster, clic droit sur un point pour le supprimer.
 - Cliquer sur un point existant y fait repasser (boucle, aller-retour).
-- Génération de boucles : choisis un départ, une distance ou une durée et un dénivelé,
+- Génération de boucles : choisis un départ, une distance ou une durée, et un dénivelé
+  (libre, environ, au plus, au moins ou entre deux valeurs),
   et l'app en propose jusqu'à trois, à 10 % près sur la distance ou la durée, à ajuster
   ensuite. Là où le relief manque, elle répète une montée, et prévient si ça ne suffit pas.
+- Séance et tracé ensemble : « Créer un tracé » depuis une séance de course cherche une boucle
+  de la bonne durée. Les étapes s'affichent en couleurs sur la carte et le profil (d'après tes
+  allures par zone), et les deux fichiers sont envoyés sur la montre d'un coup.
 - Profil d'altitude lié à la carte : distance, altitude et pente sous la souris.
 - Distance, D+, D− et durée estimée (100 m de montée comptent comme 1 km de plat).
 - Envoi sur la montre par USB, avec des repères aux bifurcations et aux sommets.
@@ -49,6 +53,17 @@ du tracé sont envoyés à [BRouter](https://brouter.de) (chemins, données Open
 l'[IGN](https://geoservices.ign.fr) (altitudes). La génération de boucles télécharge les chemins
 du secteur par [Overpass](https://overpass-api.de) et ne marche qu'en France. Hors de France, les altitudes sont celles
 de BRouter, moins précises.
+
+### Suivre une séance sur un tracé
+
+![Séance sur un tracé](docs/seance-trace.png)
+
+La montre garde deux fichiers séparés, à lancer l'un après l'autre (essayé sur une Instinct 2) :
+
+1. Ouvre l'activité Course, sans démarrer le chrono.
+2. MENU > Entraînement > Entraînements : choisis la séance et lance-la.
+3. MENU > Navigation > Parcours : choisis le tracé et lance-le.
+4. Démarre le chrono.
 
 ## Installation
 
@@ -134,6 +149,7 @@ l'application macOS (Intel et Apple Silicon), et les attache à une Release GitH
 - `src/routes_ui.rs` : onglet « Tracés » (carte et profil).
 - `src/route.rs` : modèle de tracé, distance et dénivelé.
 - `src/generator.rs` : recherche de boucles et de montées à répéter.
+- `src/plan.rs` : étapes d'une séance placées le long d'un tracé.
 - `src/network.rs` : réseau des chemins d'un secteur et trajets.
 - `src/geo.rs` : services en ligne (chemins, altitudes, lieux) ; `cargo test -- --ignored --test-threads=1`
   les interroge pour de vrai.

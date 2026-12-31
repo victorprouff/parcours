@@ -413,6 +413,7 @@ mod tests {
     fn nested_repeats_indices() {
         let s = |i| Node::Step(Step::new(i, Duration::LapButton, Target::Open));
         let w = Workout {
+            id: 0,
             name: "x".into(),
             sport: Sport::Running,
             nodes: vec![

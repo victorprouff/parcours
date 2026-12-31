@@ -166,7 +166,7 @@ pub fn decode(bytes: &[u8]) -> Result<Decoded, String> {
         lossy |= approx;
         items.push((i, Node::Step(step)));
     }
-    let workout = Workout { name, sport: sport.unwrap_or_default(), nodes: items.into_iter().map(|(_, n)| n).collect(), watch_file: None };
+    let workout = Workout { id: 0, name, sport: sport.unwrap_or_default(), nodes: items.into_iter().map(|(_, n)| n).collect(), watch_file: None };
     Ok(Decoded { workout, supported: sport.is_some(), lossy })
 }
 
@@ -282,6 +282,7 @@ mod tests {
         let mut named = Step::new(Intensity::Rest, Duration::LapButton, Target::HrRange { low: 140, high: 155 });
         named.name = "souffle".into();
         let w = Workout {
+            id: 0,
             name: "Mix".into(),
             sport: Sport::Running,
             nodes: vec![
@@ -311,6 +312,7 @@ mod tests {
     #[test]
     fn speed_becomes_pace() {
         let w = Workout {
+            id: 0,
             name: "v".into(),
             sport: Sport::Running,
             nodes: vec![Node::Step(Step::new(Intensity::Active, Duration::Time { seconds: 60 }, Target::Speed { min: 12.0, max: 15.0 }))],

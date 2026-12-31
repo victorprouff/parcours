@@ -250,6 +250,8 @@ pub struct Router<'a> {
     /// Nœuds déjà empruntés : y repasser coûte plus cher.
     used: Vec<bool>,
     heap: BinaryHeap<Entry>,
+    /// Coût d'un mètre de montée, pour contourner les côtes. Nul : le relief ne compte pas.
+    pub climb_cost: f32,
 }
 
 /// Surcoût d'un passage déjà emprunté, pour revenir par ailleurs.
@@ -258,7 +260,7 @@ const REUSE: f32 = 3.0;
 impl<'a> Router<'a> {
     pub fn new(net: &'a Network) -> Self {
         let n = net.len();
-        Self { net, best: vec![FAR; n], previous: vec![NONE; n], touched: vec![], used: vec![false; n], heap: BinaryHeap::new() }
+        Self { net, best: vec![FAR; n], previous: vec![NONE; n], touched: vec![], used: vec![false; n], heap: BinaryHeap::new(), climb_cost: 0.0 }
     }
 
     fn reset(&mut self, start: u32) {
@@ -327,6 +329,9 @@ impl<'a> Router<'a> {
             }
             for e in &net.edges[n as usize] {
                 let mut cost = if direct { e.length } else { e.cost };
+                if !direct && self.climb_cost > 0.0 {
+                    cost += self.climb_cost * (net.ele(e.to) - net.ele(n)).max(0.0) as f32;
+                }
                 if !direct && self.used[n as usize] && self.used[e.to as usize] {
                     cost *= REUSE;
                 }
@@ -414,6 +419,23 @@ pub mod tests {
         let net = Network::new(Pos::new(2.0, 48.0), 500.0, &ways);
         // 111 m : trois morceaux de 37 m.
         assert_eq!(net.len(), 4);
+    }
+
+    #[test]
+    fn goes_around_a_hill() {
+        let center = Pos::new(6.0, 48.0);
+        // Butte de 80 m entre le départ et l'arrivée.
+        let net = grid(center, 1000.0, 200.0, |x, y| (80.0 - x.hypot(y) / 5.0).max(0.0));
+        let node = |x: f64, y: f64| net.nearest(center.offset(x, y)).unwrap().0;
+        let mut router = Router::new(&net);
+        let mut top = |climb_cost| {
+            let mut path = vec![node(-600.0, 0.0)];
+            router.climb_cost = climb_cost;
+            assert!(router.extend(&mut path, node(600.0, 0.0), false));
+            router.forget(&path);
+            path.iter().map(|&n| net.ele(n)).fold(0.0, f64::max)
+        };
+        assert!(top(0.0) > 70.0 && top(20.0) < 30.0);
     }
 
     #[test]

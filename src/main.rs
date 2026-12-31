@@ -10,6 +10,7 @@ mod gpx;
 mod history;
 mod model;
 mod network;
+mod plan;
 mod route;
 mod routes_ui;
 mod storage;

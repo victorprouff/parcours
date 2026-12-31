@@ -3,12 +3,14 @@
 use crate::app::undo_redo;
 use crate::course::{self, Turn, Turns};
 use crate::fit;
-use crate::generator::{self, Goal, Proposal, Size};
+use crate::generator::{self, ClimbRange, Goal, Proposal, Size};
 use crate::geo::{self, Job, NetworkCache, Place};
 use crate::gpx;
 use crate::history::History;
+use crate::model::{Sport, Workout};
+use crate::plan::{self, Layout, Paces, Section};
 use crate::route::{self, LegKey, LegKind, Legs, Point, Pos, Route, Track};
-use crate::storage::{self, RoutesFile};
+use crate::storage::{self, Library, RoutesFile};
 use eframe::egui::{self, Align2, Color32, DragPanButtons, DragValue, FontId, Pos2, Rect, RichText, Sense, Shape, Stroke, vec2};
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
@@ -19,6 +21,15 @@ use walkers::{HttpOptions, HttpTiles, Map, MapMemory, MercatorProjection, Projec
 
 /// Le tracé, sur la carte comme sur le profil : absent des couleurs des fonds de carte.
 const TRACK: Color32 = Color32::from_rgb(214, 24, 104);
+/// Zones d'effort 1 à 5 : distinctes entre elles, y compris pour les daltoniens, et lisibles sur
+/// la carte comme sur fond sombre. Les noms des étapes sont toujours écrits sur le profil.
+const ZONES: [Color32; 5] = [
+    Color32::from_rgb(15, 163, 194),
+    Color32::from_rgb(58, 95, 217),
+    Color32::from_rgb(28, 138, 78),
+    Color32::from_rgb(240, 154, 16),
+    Color32::from_rgb(194, 32, 69),
+];
 /// Rayon de saisie d'un point ou du tracé à la souris, en pixels.
 const GRAB: f32 = 10.0;
 /// Vue de départ : la France entière.
@@ -59,13 +70,40 @@ enum Event {
     Proposals(Arc<AtomicBool>, Result<Vec<Proposal>, String>),
 }
 
+/// Façon de demander un dénivelé.
+#[derive(Clone, Copy, PartialEq)]
+enum ClimbChoice {
+    Any,
+    About,
+    AtMost,
+    AtLeast,
+    Between,
+}
+
+impl ClimbChoice {
+    const ALL: [Self; 5] = [Self::Any, Self::About, Self::AtMost, Self::AtLeast, Self::Between];
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Any => "libre",
+            Self::About => "environ",
+            Self::AtMost => "au plus",
+            Self::AtLeast => "au moins",
+            Self::Between => "entre",
+        }
+    }
+}
+
 /// Réglages et résultats de la recherche de boucles.
 struct GeneratorPanel {
     start: Option<Pos>,
     by_time: bool,
     km: f64,
     minutes: u32,
+    climb_choice: ClimbChoice,
     climb: f64,
+    /// Seconde limite de « entre ».
+    climb_max: f64,
     pace: u32,
     /// Recherche en cours : le mettre à vrai l'arrête. Sert aussi à reconnaître ses réponses.
     running: Option<Arc<AtomicBool>>,
@@ -74,12 +112,21 @@ struct GeneratorPanel {
     chosen: usize,
     message: String,
     network: NetworkCache,
+    /// Séance pour laquelle on cherche une boucle : son identifiant et son nom.
+    workout: Option<(u64, String)>,
 }
 
 impl GeneratorPanel {
     fn goal(&self, start: Pos) -> Goal {
         let size = if self.by_time { Size::Seconds(self.minutes as f64 * 60.0) } else { Size::Meters(self.km * 1000.0) };
-        Goal { start, size, climb: self.climb, pace: self.pace }
+        let climb = match self.climb_choice {
+            ClimbChoice::Any => ClimbRange::ANY,
+            ClimbChoice::About => ClimbRange::about(self.climb),
+            ClimbChoice::AtMost => ClimbRange { min: 0.0, max: self.climb },
+            ClimbChoice::AtLeast => ClimbRange { min: self.climb, max: f64::INFINITY },
+            ClimbChoice::Between => ClimbRange::between(self.climb, self.climb_max),
+        };
+        Goal { start, size, climb, pace: self.pace }
     }
 
     /// Ce qui manque aux propositions par rapport à la demande, s'il y a lieu.
@@ -90,9 +137,18 @@ impl GeneratorPanel {
             let what = if self.by_time { "durée" } else { "distance" };
             return Some(format!("⚠ Aucune boucle de la bonne {what} depuis ce départ : voici la moins éloignée. Essaie un autre départ."));
         }
-        let up = self.proposals.iter().map(|p| p.climb).fold(0.0, f64::max);
-        (up < goal.climb * 0.85).then(|| {
-            format!("⚠ Pas assez de relief à portée de ce départ : {up:.0} m de D+ au mieux au lieu de {:.0}. Essaie un départ plus vallonné.", goal.climb)
+        let ClimbRange { min, max } = goal.climb;
+        // Une valeur approximative laisse de la marge, pas une limite.
+        let margin = if goal.climb.is_exact() { 0.15 } else { 0.0 };
+        let most = self.proposals.iter().map(|p| p.climb).fold(0.0, f64::max);
+        if most < min * (1.0 - margin) {
+            return Some(format!(
+                "⚠ Pas assez de relief à portée de ce départ : {most:.0} m de D+ au mieux au lieu de {min:.0}. Essaie un départ plus vallonné."
+            ));
+        }
+        let least = self.proposals.iter().map(|p| p.climb).fold(f64::MAX, f64::min);
+        (!goal.climb.is_exact() && least > max).then(|| {
+            format!("⚠ Trop de relief autour de ce départ : {least:.0} m de D+ au minimum au lieu de {max:.0}. Essaie un départ plus plat.")
         })
     }
 
@@ -160,12 +216,16 @@ pub struct RoutesTab {
     saved: (Vec<Route>, (f64, f64, f64)),
     legs_changed: bool,
     dirty_since: Option<f64>,
+    /// Allures sur le plat dans chaque zone, et celles déjà enregistrées.
+    paces: Paces,
+    saved_paces: Paces,
 }
 
 impl RoutesTab {
     pub fn new(mut file: RoutesFile) -> Self {
         let (tx, rx) = channel();
         let view = file.view.unwrap_or(FRANCE);
+        let paces = file.paces.unwrap_or(plan::default_paces());
         let mut memory = MapMemory::default();
         memory.center_at(lon_lat(view.0, view.1));
         let _ = memory.set_zoom(view.2);
@@ -200,6 +260,8 @@ impl RoutesTab {
             confirm_delete: None,
             legs_changed: false,
             dirty_since: None,
+            paces,
+            saved_paces: paces,
         }
     }
 
@@ -208,13 +270,21 @@ impl RoutesTab {
         Self { online: false, ..Self::new(RoutesFile::default()) }
     }
 
+    #[cfg(test)]
+    pub fn add_test_route(&mut self, name: &str, workout: Option<u64>) {
+        let points: Vec<Point> =
+            (0..=900).map(|i| Point { pos: Pos::new(7.0, 48.0 + i as f64 * 1e-4), ele: Some(500.0) }).collect();
+        let route = Route::import(name, &points, &mut self.legs);
+        self.add(Route { workout, ..route });
+    }
+
     fn view(&self) -> (f64, f64, f64) {
         let center = self.memory.detached().unwrap_or(lon_lat(FRANCE.0, FRANCE.1));
         (center.x(), center.y(), self.memory.zoom())
     }
 
     fn is_dirty(&self) -> bool {
-        self.legs_changed || self.saved.1 != self.view() || self.saved.0 != self.routes
+        self.legs_changed || self.paces != self.saved_paces || self.saved.1 != self.view() || self.saved.0 != self.routes
     }
 
     /// Sauvegarde automatique, une seconde après le premier changement.
@@ -234,9 +304,12 @@ impl RoutesTab {
             return;
         }
         let view = self.view();
-        match storage::save_routes(&RoutesFile::new(&self.routes, &self.legs, &self.turns, Some(view))) {
+        let mut file = RoutesFile::new(&self.routes, &self.legs, &self.turns, Some(view));
+        file.paces = Some(self.paces);
+        match storage::save_routes(&file) {
             Ok(()) => {
                 self.saved = (self.routes.clone(), view);
+                self.saved_paces = self.paces;
                 self.legs_changed = false;
             }
             Err(e) => self.status = format!("Erreur de sauvegarde : {e}"),
@@ -371,8 +444,9 @@ impl RoutesTab {
     }
 
     /// Dépose le tracé ouvert dans `NewFiles`, que la montre importe une fois débranchée.
-    fn send_to_watch(&mut self, track: &Track, export_dir: &mut String) {
-        let Some(route) = self.routes.get(self.selected) else { return };
+    /// Renvoie vrai si c'est fait.
+    fn send_to_watch(&mut self, track: &Track, export_dir: &mut String) -> bool {
+        let Some(route) = self.routes.get(self.selected) else { return false };
         // Le dossier réglé dans l'onglet Séances, sauf si ce n'est pas (ou plus) celui d'une montre.
         let known = PathBuf::from(export_dir.trim());
         let dir = if !export_dir.trim().is_empty() && known.parent().is_some_and(|p| p.is_dir()) {
@@ -382,18 +456,30 @@ impl RoutesTab {
             found
         } else {
             self.status = "Montre introuvable : branche-la en USB, puis réessaie.".into();
-            return;
+            return false;
         };
         let markers = course::markers(route, track, &self.turns);
         let bytes = course::encode(route, track, &markers, std::time::SystemTime::now());
         // Préfixe : une séance de même nom ne doit pas être écrasée.
         let name = format!("Trace_{}.fit", fit::safe_name(&route.name).unwrap_or("sans_nom".into()));
-        self.status = match storage::export(&dir, &name, &bytes) {
+        let result = storage::export(&dir, &name, &bytes);
+        let sent = result.is_ok();
+        self.status = match result {
             Ok(path) => {
                 format!("Envoyé avec {} repères : {}. Débranche la montre pour qu'elle l'importe.", markers.len(), path.display())
             }
             Err(e) => format!("Échec de l'envoi : {e}"),
         };
+        sent
+    }
+
+    /// Complète le message d'envoi du tracé avec celui de sa séance.
+    pub fn workout_sent(&mut self, message: &str) {
+        self.status = format!(
+            "Tracé : {}\nSéance : {message}\nSur la montre, dans l'activité Course : MENU > Entraînement pour lancer la séance, \
+             puis MENU > Navigation > Parcours pour le tracé.",
+            self.status
+        );
     }
 
     // -----------------------------------------------------------------------
@@ -402,6 +488,44 @@ impl RoutesTab {
     fn add(&mut self, route: Route) {
         self.routes.push(route);
         self.selected = self.routes.len() - 1;
+    }
+
+    /// Premier tracé associé à cet entraînement.
+    pub fn for_workout(&self, id: u64) -> Option<usize> {
+        self.routes.iter().position(|r| r.workout == Some(id))
+    }
+
+    pub fn open(&mut self, i: usize) {
+        self.close_generator();
+        self.selected = i;
+        self.fit_view();
+    }
+
+    /// Ouvre la recherche de boucles, réglée pour cette séance.
+    pub fn generate_for(&mut self, workout: &Workout) {
+        self.close_generator();
+        self.open_generator();
+        let needs = plan::needs(&plan::parts(workout, &self.paces));
+        let Some(g) = &mut self.generator else { return };
+        g.workout = Some((workout.id, workout.name.clone()));
+        if let Some(needs) = needs {
+            g.by_time = !needs.by_distance;
+            g.minutes = ((needs.seconds / 60.0).round() as u32).clamp(20, 600);
+            g.km = ((needs.meters / 100.0).round() / 10.0).clamp(2.0, 60.0);
+            g.pace = needs.pace.round() as u32;
+        }
+    }
+
+    /// Étapes de la séance associée au tracé affiché, posées le long de celui-ci.
+    fn layout(&self, workouts: &[Workout], track: &Track) -> Option<Layout> {
+        let route = self.shown_route()?;
+        let id = match &self.generator {
+            Some(g) => g.workout.as_ref().map(|(id, _)| *id),
+            None => route.workout,
+        }?;
+        let workout = workouts.iter().find(|w| w.id == id)?;
+        let parts = plan::parts(workout, &self.paces);
+        (!parts.is_empty()).then(|| Layout::new(parts, track, route.pace))
     }
 
     /// Tracé montré sur la carte et le profil : la proposition choisie ou le tracé ouvert.
@@ -419,7 +543,9 @@ impl RoutesTab {
             by_time: false,
             km: 12.0,
             minutes: 90,
+            climb_choice: ClimbChoice::About,
             climb: 300.0,
+            climb_max: 600.0,
             pace: current.map_or(Route::new("").pace, |r| r.pace),
             running: None,
             progress: 0.0,
@@ -427,6 +553,7 @@ impl RoutesTab {
             chosen: 0,
             message: String::new(),
             network: NetworkCache::default(),
+            workout: None,
         });
         self.dragged.clear();
         self.pressed = None;
@@ -469,7 +596,14 @@ impl RoutesTab {
 
     /// Ajoute la proposition choisie aux tracés, pour l'ajuster et l'exporter.
     fn keep_proposal(&mut self) {
-        let Some(route) = self.shown_route().cloned() else { return };
+        let Some(mut route) = self.shown_route().cloned() else { return };
+        if let Some((id, name)) = self.generator.as_ref().and_then(|g| g.workout.clone()) {
+            route.workout = Some(id);
+            // Le même nom des deux côtés, pour s'y retrouver sur la montre.
+            if !name.trim().is_empty() {
+                route.name = name;
+            }
+        }
         self.close_generator();
         self.status = format!("« {} » ajouté à tes tracés.", route.name);
         self.add(route);
@@ -492,8 +626,10 @@ impl RoutesTab {
         let _ = self.memory.set_zoom(zoom.clamp(3.0, 16.0));
     }
 
-    pub fn show(&mut self, ui: &mut egui::Ui, export_dir: &mut String) {
+    /// Renvoie l'identifiant de la séance à envoyer aussi sur la montre, si le tracé vient de l'être.
+    pub fn show(&mut self, ui: &mut egui::Ui, lib: &mut Library) -> Option<u64> {
         self.receive();
+        let mut send = None;
         egui::Panel::left("traces").default_size(220.0).show(ui, |ui| self.list_panel(ui));
         let key = (self.selected, self.routes.len());
         if self.history_key != key {
@@ -509,24 +645,26 @@ impl RoutesTab {
         self.compute_next(&ui.ctx().clone());
 
         let track = self.shown_route().map(|r| r.track(&self.legs));
+        let layout = track.as_ref().and_then(|t| self.layout(&lib.workouts, t));
         if self.generator.is_some() {
             egui::Panel::bottom("propositions").default_size(230.0).size_range(210.0..=400.0).resizable(true).show(ui, |ui| {
                 self.proposals_bar(ui);
                 if let Some(track) = &track {
-                    self.profile(ui, track);
+                    self.profile(ui, track, layout.as_ref());
                 }
             });
         } else if let Some(track) = &track {
             egui::Panel::bottom("profil").default_size(210.0).size_range(130.0..=400.0).resizable(true).show(ui, |ui| {
-                self.summary(ui, track, export_dir);
-                self.profile(ui, track);
+                send = self.summary(ui, track, layout.as_ref(), &mut lib.export_dir);
+                self.profile(ui, track, layout.as_ref());
             });
         }
         egui::CentralPanel::default().show(ui, |ui| {
-            self.toolbar(ui);
-            self.map(ui, track.as_ref());
+            self.toolbar(ui, &lib.workouts);
+            self.map(ui, track.as_ref(), layout.as_ref());
         });
         self.delete_dialog(&ui.ctx().clone());
+        send
     }
 
     fn list_panel(&mut self, ui: &mut egui::Ui) {
@@ -569,9 +707,7 @@ impl RoutesTab {
             }
         });
         if let Some(i) = open {
-            self.close_generator();
-            self.selected = i;
-            self.fit_view();
+            self.open(i);
         }
     }
 
@@ -603,7 +739,7 @@ impl RoutesTab {
         }
     }
 
-    fn toolbar(&mut self, ui: &mut egui::Ui) {
+    fn toolbar(&mut self, ui: &mut egui::Ui, workouts: &[Workout]) {
         ui.horizontal_wrapped(|ui| {
             let field = egui::TextEdit::singleline(&mut self.query).id(search_id()).desired_width(200.0);
             let field = ui.add(field.hint_text("Aller à… (forêt, sommet, ville)"));
@@ -659,7 +795,7 @@ impl RoutesTab {
         }
 
         if self.generator.is_some() {
-            self.generator_bar(ui);
+            self.generator_bar(ui, workouts);
             return;
         }
         let Some(route) = self.routes.get_mut(self.selected) else { return };
@@ -676,13 +812,28 @@ impl RoutesTab {
                 let start = route.waypoints[0].pos;
                 route.push(start, leg_kind(self.straight));
             }
+            ui.separator();
+            ui.label("Séance :");
+            let name = |w: &Workout| if w.name.is_empty() { "(sans nom)".to_string() } else { w.name.clone() };
+            let current = workouts.iter().find(|w| Some(w.id) == route.workout);
+            egui::ComboBox::from_id_salt("seance").selected_text(current.map_or("aucune".into(), name)).show_ui(ui, |ui| {
+                ui.selectable_value(&mut route.workout, None, "aucune");
+                for w in workouts.iter().filter(|w| w.sport == Sport::Running) {
+                    ui.selectable_value(&mut route.workout, Some(w.id), name(w));
+                }
+            });
         });
     }
 
-    fn generator_bar(&mut self, ui: &mut egui::Ui) {
+    fn generator_bar(&mut self, ui: &mut egui::Ui, workouts: &[Workout]) {
         let Some(g) = &mut self.generator else { return };
+        let mut paces = self.paces;
         let (mut search, mut close) = (false, false);
         ui.horizontal_wrapped(|ui| {
+            if let Some((_, name)) = &g.workout {
+                ui.label(RichText::new(format!("Séance « {name} »")).strong());
+                ui.separator();
+            }
             ui.add_enabled_ui(g.running.is_none(), |ui| {
                 ui.selectable_value(&mut g.by_time, false, "Distance");
                 ui.selectable_value(&mut g.by_time, true, "Durée");
@@ -692,9 +843,25 @@ impl RoutesTab {
                     ui.add(DragValue::new(&mut g.km).range(2.0..=60.0).speed(0.1).max_decimals(1).suffix(" km"));
                 }
                 ui.label("D+");
-                ui.add(DragValue::new(&mut g.climb).range(0.0..=3000.0).speed(5.0).max_decimals(0).suffix(" m"));
-                ui.label("Allure sur le plat :");
-                ui.add(two_units(&mut g.pace, ":").range(180..=1200));
+                egui::ComboBox::from_id_salt("denivele").width(80.0).selected_text(g.climb_choice.label()).show_ui(ui, |ui| {
+                    for choice in ClimbChoice::ALL {
+                        ui.selectable_value(&mut g.climb_choice, choice, choice.label());
+                    }
+                });
+                let meters = |value| DragValue::new(value).range(0.0..=3000.0).speed(5.0).max_decimals(0).suffix(" m");
+                if g.climb_choice != ClimbChoice::Any {
+                    ui.add(meters(&mut g.climb));
+                }
+                if g.climb_choice == ClimbChoice::Between {
+                    ui.label("et");
+                    ui.add(meters(&mut g.climb_max));
+                }
+                if g.workout.is_some() {
+                    paces_menu(ui, &mut paces);
+                } else {
+                    ui.label("Allure sur le plat :");
+                    ui.add(two_units(&mut g.pace, ":").range(180..=1200));
+                }
             });
             ui.separator();
             if g.running.is_some() {
@@ -708,6 +875,13 @@ impl RoutesTab {
             }
             close = ui.button("Fermer").clicked();
         });
+        if paces != self.paces {
+            self.paces = paces;
+            let workout = workouts.iter().find(|w| g.workout.as_ref().is_some_and(|(id, _)| *id == w.id));
+            if let Some(needs) = workout.and_then(|w| plan::needs(&plan::parts(w, &paces))) {
+                g.pace = needs.pace.round() as u32;
+            }
+        }
         if search {
             self.generate(&ui.ctx().clone());
         }
@@ -762,11 +936,13 @@ impl RoutesTab {
         }
     }
 
-    fn summary(&mut self, ui: &mut egui::Ui, track: &Track, export_dir: &mut String) {
+    /// Renvoie l'identifiant de la séance à envoyer avec le tracé, s'il vient de l'être.
+    fn summary(&mut self, ui: &mut egui::Ui, track: &Track, layout: Option<&Layout>, export_dir: &mut String) -> Option<u64> {
         ui.add_space(4.0);
         let elevations = track.elevations();
         let climb = elevations.as_ref().map(|e| route::climb(e));
-        let Some(route) = self.routes.get_mut(self.selected) else { return };
+        let route = self.routes.get_mut(self.selected)?;
+        let workout = route.workout.filter(|_| layout.is_some());
         let failed = route.leg_keys().find(|k| self.failed.contains_key(k));
         let (mut export, mut send) = (false, false);
         ui.horizontal_wrapped(|ui| {
@@ -777,22 +953,30 @@ impl RoutesTab {
             };
             ui.label(RichText::new(text).strong().size(18.0));
             if let Some(c) = &climb {
-                let minutes = (route::estimated_time(route.pace, track.length(), c.up) / 60.0).round() as u32;
+                let seconds = layout.map_or(route::estimated_time(route.pace, track.length(), c.up), |l| l.seconds);
+                let minutes = (seconds / 60.0).round() as u32;
                 ui.label(RichText::new(format!("≈ {}h{:02}", minutes / 60, minutes % 60)).size(18.0))
                     .on_hover_text("Estimation : 100 m de montée comptent comme 1 km de plat");
             }
             ui.separator();
-            ui.label("Allure sur le plat :");
-            ui.add(two_units(&mut route.pace, ":").range(180..=1200));
-            ui.label("/km");
+            if layout.is_some() {
+                paces_menu(ui, &mut self.paces);
+            } else {
+                ui.label("Allure sur le plat :");
+                ui.add(two_units(&mut route.pace, ":").range(180..=1200));
+                ui.label("/km");
+            }
             ui.separator();
             let busy = self.in_flight.is_some();
             let hint = if busy { "Calcul du tracé en cours" } else { "Le tracé n'est pas complet" };
             let ready = track.complete && !busy;
-            let button = egui::Button::new(RichText::new("Envoyer sur la montre").strong());
+            let (label, help) = match workout {
+                Some(_) => ("Envoyer séance et tracé", "La séance et le tracé, avec des repères aux bifurcations et aux sommets"),
+                None => ("Envoyer sur la montre", "Avec des repères aux bifurcations et aux sommets"),
+            };
             send = ui
-                .add_enabled(ready, button)
-                .on_hover_text("Avec des repères aux bifurcations et aux sommets")
+                .add_enabled(ready, egui::Button::new(RichText::new(label).strong()))
+                .on_hover_text(help)
                 .on_disabled_hover_text(hint)
                 .clicked();
             let button = egui::Button::new("Exporter en .gpx");
@@ -801,9 +985,10 @@ impl RoutesTab {
                 ui.spinner();
             }
         });
-        if send {
-            self.send_to_watch(track, export_dir);
+        if let Some(note) = layout.and_then(|l| layout_note(l, track)) {
+            ui.label(RichText::new(note).color(ui.visuals().warn_fg_color));
         }
+        let sent = send && self.send_to_watch(track, export_dir);
         if export {
             self.export(ui.ctx(), &self.routes[self.selected].name, track);
         }
@@ -817,12 +1002,13 @@ impl RoutesTab {
         } else if !self.status.is_empty() {
             ui.label(RichText::new(&self.status).weak());
         }
+        workout.filter(|_| sent)
     }
 
     // -----------------------------------------------------------------------
     // Carte
 
-    fn map(&mut self, ui: &mut egui::Ui, track: Option<&Track>) {
+    fn map(&mut self, ui: &mut egui::Ui, track: Option<&Track>, layout: Option<&Layout>) {
         if self.online && self.tiles.is_none() {
             let options = || HttpOptions {
                 cache: storage::tiles_cache(),
@@ -864,7 +1050,7 @@ impl RoutesTab {
 
         let painter = ui.painter().with_clip_rect(rect);
         if let Some(track) = track {
-            self.draw_track(&painter, &projector, track);
+            self.draw_track(&painter, &projector, track, layout);
         } else if let Some(start) = self.generator.as_ref().and_then(|g| g.start) {
             draw_start(&painter, screen(&projector, start));
         }
@@ -979,13 +1165,14 @@ impl RoutesTab {
         (distance <= GRAB).then(|| Target::Line(track.map_or(1, |t| t.points[i].leg)))
     }
 
-    fn draw_track(&self, painter: &egui::Painter, projector: &Projector, track: &Track) {
+    fn draw_track(&self, painter: &egui::Painter, projector: &Projector, track: &Track, layout: Option<&Layout>) {
         let halo = Stroke::new(7.0, Color32::from_white_alpha(200));
-        let line = Stroke::new(3.5, TRACK);
         // Un trait continu par suite de tronçons calculés, des pointillés pour les autres.
-        let runs: Vec<(bool, Vec<Pos2>)> = track
+        // Une couleur par étape de la séance.
+        let from = |dist: f64| layout.and_then(|l| l.at(dist)).map(|s| s.from);
+        let mut runs: Vec<(bool, Color32, Vec<Pos2>)> = track
             .points
-            .chunk_by(|a, b| a.known == b.known)
+            .chunk_by(|a, b| a.known == b.known && from(a.dist) == from(b.dist))
             .map(|run| {
                 let mut points: Vec<Pos2> = Vec::new();
                 for p in run {
@@ -994,21 +1181,28 @@ impl RoutesTab {
                         points.push(p);
                     }
                 }
-                (run[0].known, points)
+                (run[0].known, section_color(layout, run[0].dist), points)
             })
             .collect();
-        for (known, points) in &runs {
+        // Pas de trou là où la couleur change.
+        for i in 1..runs.len() {
+            if runs[i].0 && runs[i - 1].0 {
+                let joint = runs[i].2.first().copied();
+                runs[i - 1].2.extend(joint);
+            }
+        }
+        for (known, _, points) in &runs {
             if *known {
                 painter.add(Shape::line(points.clone(), halo));
             }
         }
-        for (known, points) in runs {
+        // Petits chevrons pour le sens de parcours.
+        let mut since = 60.0;
+        for (known, color, points) in runs {
             if !known {
-                painter.extend(Shape::dashed_line(&points, Stroke::new(2.5, TRACK), 8.0, 6.0));
+                painter.extend(Shape::dashed_line(&points, Stroke::new(2.5, color), 8.0, 6.0));
                 continue;
             }
-            // Petits chevrons pour le sens de parcours.
-            let mut since = 60.0;
             for pair in points.windows(2) {
                 since += pair[0].distance(pair[1]);
                 if since > 120.0 && pair[0].distance(pair[1]) > 2.0 {
@@ -1016,10 +1210,10 @@ impl RoutesTab {
                     let dir = (pair[1] - pair[0]).normalized() * 7.0;
                     let tip = pair[1];
                     let wings = [tip - dir + dir.rot90() * 0.8, tip, tip - dir - dir.rot90() * 0.8];
-                    painter.add(Shape::line(wings.to_vec(), Stroke::new(2.5, TRACK)));
+                    painter.add(Shape::line(wings.to_vec(), Stroke::new(2.5, color)));
                 }
             }
-            painter.add(Shape::line(points, line));
+            painter.add(Shape::line(points, Stroke::new(3.5, color)));
         }
         let Some(route) = self.shown_route() else { return };
         for i in (0..route.waypoints.len()).rev() {
@@ -1038,7 +1232,7 @@ impl RoutesTab {
     // -----------------------------------------------------------------------
     // Profil d'altitude
 
-    fn profile(&mut self, ui: &mut egui::Ui, track: &Track) {
+    fn profile(&mut self, ui: &mut egui::Ui, track: &Track, layout: Option<&Layout>) {
         let (rect, response) = ui.allocate_exact_size(ui.available_size(), Sense::hover());
         let painter = ui.painter().with_clip_rect(rect);
         let (weak, text) = (ui.visuals().weak_text_color(), ui.visuals().text_color());
@@ -1052,7 +1246,9 @@ impl RoutesTab {
             painter.text(rect.center(), Align2::CENTER_CENTER, message, FontId::proportional(13.0), weak);
             return;
         };
-        let plot = Rect::from_min_max(rect.min + vec2(48.0, 18.0), rect.max - vec2(12.0, 20.0));
+        // Une ligne de plus en haut pour le nom des étapes.
+        let top = if layout.is_some() { 36.0 } else { 18.0 };
+        let plot = Rect::from_min_max(rect.min + vec2(48.0, top), rect.max - vec2(12.0, 20.0));
         if plot.width() < 50.0 || plot.height() < 20.0 {
             return;
         }
@@ -1090,25 +1286,50 @@ impl RoutesTab {
         }
 
         // Une colonne par pixel au plus : assez fin, et le remplissage reste simple à trianguler.
-        let mut line: Vec<Pos2> = Vec::new();
+        let mut line: Vec<(Pos2, Color32)> = Vec::new();
         for (p, &e) in track.points.iter().zip(&elevations) {
-            let p = at(p.dist, e);
-            if line.last().is_none_or(|last| p.x - last.x >= 1.0) {
-                line.push(p);
+            let (dist, p) = (p.dist, at(p.dist, e));
+            if line.last().is_none_or(|last| p.x - last.0.x >= 1.0) {
+                line.push((p, section_color(layout, dist)));
             }
         }
-        let mut area = egui::Mesh::default();
-        for (i, p) in line.iter().enumerate() {
-            area.colored_vertex(*p, TRACK.gamma_multiply(0.22));
-            area.colored_vertex(Pos2::new(p.x, plot.bottom()), TRACK.gamma_multiply(0.22));
-            if i > 0 {
-                let v = 2 * i as u32;
-                area.add_triangle(v - 2, v - 1, v);
-                area.add_triangle(v - 1, v, v + 1);
+        // D'un seul tenant par couleur, chaque morceau commençant où finit le précédent.
+        let mut start = 0;
+        for piece in line.chunk_by(|a, b| a.1 == b.1) {
+            let color = piece[0].1;
+            let end = start + piece.len();
+            let points: Vec<Pos2> = line[start.saturating_sub(1)..end].iter().map(|p| p.0).collect();
+            start = end;
+            let mut area = egui::Mesh::default();
+            for (i, p) in points.iter().enumerate() {
+                area.colored_vertex(*p, color.gamma_multiply(0.22));
+                area.colored_vertex(Pos2::new(p.x, plot.bottom()), color.gamma_multiply(0.22));
+                if i > 0 {
+                    let v = 2 * i as u32;
+                    area.add_triangle(v - 2, v - 1, v);
+                    area.add_triangle(v - 1, v, v + 1);
+                }
+            }
+            painter.add(area);
+            painter.add(Shape::line(points, Stroke::new(2.0, color)));
+        }
+        if let Some(layout) = layout {
+            for section in &layout.sections {
+                let (left, right) = (at(section.from, low).x, at(section.to, low).x);
+                if section.from > 0.0 {
+                    painter.vline(left, (plot.top() - 16.0)..=plot.bottom(), Stroke::new(1.0, weak.gamma_multiply(0.6)));
+                }
+                // Le plus détaillé des noms qui tient dans la largeur de l'étape.
+                let (full, short) = section_labels(layout, section);
+                let label = [full, short].into_iter().find_map(|label| {
+                    let galley = painter.layout_no_wrap(label, font.clone(), text);
+                    (galley.size().x + 8.0 <= right - left).then_some(galley)
+                });
+                if let Some(galley) = label {
+                    painter.galley(Pos2::new((left + right - galley.size().x) / 2.0, plot.top() - 17.0), galley, text);
+                }
             }
         }
-        painter.add(area);
-        painter.add(Shape::line(line, Stroke::new(2.0, TRACK)));
 
         if let Some(p) = response.hover_pos() {
             self.cursor = Some(((p.x - plot.left()) / plot.width()).clamp(0.0, 1.0) as f64 * length);
@@ -1118,14 +1339,59 @@ impl RoutesTab {
         let Some(i) = self.cursor.and_then(|d| track.at(d)) else { return };
         let here = at(track.points[i].dist, elevations[i]);
         painter.vline(here.x, plot.y_range(), Stroke::new(1.0, weak));
-        painter.circle(here, 5.0, TRACK, Stroke::new(2.0, ui.visuals().panel_fill));
+        painter.circle(here, 5.0, section_color(layout, track.points[i].dist), Stroke::new(2.0, ui.visuals().panel_fill));
         // Le « + 0.0 » évite d'afficher « -0 % ».
         let slope = track.slope(&elevations, i).round() + 0.0;
-        let label = format!("{:.2} km · {:.0} m · pente {slope:+.0} %", track.points[i].dist / 1000.0, elevations[i]);
+        let mut label = format!("{:.2} km · {:.0} m · pente {slope:+.0} %", track.points[i].dist / 1000.0, elevations[i]);
+        if let Some((l, section)) = layout.and_then(|l| Some((l, l.at(track.points[i].dist)?))) {
+            label = format!("{label} · {}", section_labels(l, section).0);
+        }
         let galley = painter.layout_no_wrap(label, FontId::proportional(12.0), text);
         let x = (here.x - galley.size().x / 2.0).clamp(plot.left(), (plot.right() - galley.size().x).max(plot.left()));
         painter.galley(Pos2::new(x, rect.top()), galley, text);
     }
+}
+
+fn section_color(layout: Option<&Layout>, dist: f64) -> Color32 {
+    layout.and_then(|l| l.part(l.at(dist)?)).map_or(TRACK, |part| ZONES[part.zone as usize - 1])
+}
+
+/// Description complète et description courte d'une partie du tracé.
+fn section_labels(layout: &Layout, section: &Section) -> (String, String) {
+    let Some(part) = layout.part(section) else { return ("après la séance".into(), "après".into()) };
+    let up = section.up.map_or(String::new(), |up| format!(" · D+ {up:.0} m"));
+    (part.label() + &up, part.title.clone())
+}
+
+/// Ce qui ne colle pas entre la séance et le tracé, s'il y a lieu.
+fn layout_note(layout: &Layout, track: &Track) -> Option<String> {
+    if layout.missing > 120.0 && layout.missing > 0.05 * layout.seconds {
+        return Some(format!("⚠ La séance dure environ {:.0} min de plus que le tracé.", layout.missing / 60.0));
+    }
+    let rest = layout.sections.last().filter(|s| s.part.is_none()).map_or(0.0, |s| s.to - s.from);
+    if rest > 300.0 && rest > 0.05 * track.length() {
+        return Some(format!("⚠ La séance se termine environ {:.1} km avant la fin du tracé.", rest / 1000.0));
+    }
+    plan::has_open_parts(&layout.parts)
+        .then(|| "Les étapes au bouton Lap n'ont pas de longueur connue : la position des suivantes est approximative.".into())
+}
+
+/// Allures sur le plat dans chaque zone, dont dépend la place des étapes sur le tracé.
+fn paces_menu(ui: &mut egui::Ui, paces: &mut Paces) {
+    let help = "Tes allures habituelles sur le plat : elles servent à situer les étapes sur le tracé";
+    let config = egui::containers::menu::MenuConfig::new().close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside);
+    let button = egui::containers::menu::MenuButton::new("Allures par zone ⏷").config(config);
+    let (response, _) = button.ui(ui, |ui| {
+        for (i, pace) in paces.iter_mut().enumerate() {
+            ui.horizontal(|ui| {
+                ui.colored_label(ZONES[i], "⏺");
+                ui.label(format!("Z{}", i + 1));
+                ui.add(two_units(pace, ":").range(150..=1200));
+                ui.label("/km");
+            });
+        }
+    });
+    response.on_hover_text(help);
 }
 
 fn draw_start(painter: &egui::Painter, center: Pos2) {
@@ -1192,6 +1458,8 @@ mod tests {
     struct Robot {
         ctx: egui::Context,
         tab: RoutesTab,
+        lib: Library,
+        sent: Option<u64>,
         time: f64,
     }
 
@@ -1200,7 +1468,7 @@ mod tests {
             let mut tab = RoutesTab::offline();
             tab.routes.push(Route::new("essai"));
             tab.memory.set_zoom(14.0).unwrap();
-            let mut robot = Self { ctx: egui::Context::default(), tab, time: 0.0 };
+            let mut robot = Self { ctx: egui::Context::default(), tab, lib: Library::default(), sent: None, time: 0.0 };
             (0..3).for_each(|_| robot.frame(vec![]));
             robot
         }
@@ -1214,7 +1482,8 @@ mod tests {
                 ..Default::default()
             };
             let tab = &mut self.tab;
-            self.ctx.run_ui(input, |ui| tab.show(ui, &mut String::new())).textures_delta.clear();
+            let lib = &mut self.lib;
+            self.ctx.run_ui(input, |ui| self.sent = self.sent.or(tab.show(ui, lib))).textures_delta.clear();
         }
 
         fn button(&mut self, pos: Pos2, button: PointerButton, pressed: bool) {
@@ -1355,6 +1624,54 @@ mod tests {
     }
 
     #[test]
+    fn climb_choices() {
+        let mut r = Robot::new();
+        r.tab.open_generator();
+        let g = r.tab.generator.as_mut().unwrap();
+        (g.climb, g.climb_max) = (1000.0, 400.0);
+        let start = Pos::new(6.0, 48.0);
+        let ranges = ClimbChoice::ALL.map(|choice| {
+            g.climb_choice = choice;
+            let range = g.goal(start).climb;
+            (range.min, range.max)
+        });
+        let inf = f64::INFINITY;
+        assert_eq!(ranges, [(0.0, inf), (1000.0, 1000.0), (0.0, 1000.0), (1000.0, inf), (400.0, 1000.0)]);
+        r.frame(vec![]);
+    }
+
+    #[test]
+    fn workout_on_a_route() {
+        let mut r = Robot::new();
+        r.lib.identify();
+        let workout = r.lib.workouts[0].clone();
+        r.tab.generate_for(&workout);
+        r.frame(vec![]);
+        // 15 min + 10 × (400 m + 1 min 30) + 10 min.
+        let g = r.tab.generator.as_ref().unwrap();
+        assert!(g.by_time && (54..=58).contains(&g.minutes), "{}", g.minutes);
+        assert!(g.workout.is_some());
+
+        // Le tracé gardé porte le nom de la séance, et ses étapes s'affichent.
+        let points: Vec<Point> =
+            (0..=900).map(|i| Point { pos: Pos::new(7.0, 48.0 + i as f64 * 1e-4), ele: Some(500.0 + (i % 100) as f32) }).collect();
+        let route = Route::import("i", &points, &mut r.tab.legs);
+        r.tab.close_generator();
+        r.tab.add(Route { workout: Some(workout.id), ..route });
+        r.tab.fit_view();
+        (0..3).for_each(|_| r.frame(vec![]));
+        let track = r.tab.routes[1].track(&r.tab.legs);
+        let layout = r.tab.layout(&r.lib.workouts, &track).expect("étapes");
+        assert_eq!(layout.parts.len(), 22);
+        assert_eq!(section_color(Some(&layout), 100.0), ZONES[1]);
+        assert_eq!(r.tab.for_workout(workout.id), Some(1));
+        // Séance supprimée : le tracé reste utilisable.
+        r.lib.workouts.clear();
+        r.frame(vec![]);
+        assert!(r.tab.layout(&r.lib.workouts, &track).is_none());
+    }
+
+    #[test]
     fn sends_to_watch() {
         let garmin = std::env::temp_dir().join(format!("parcours-montre-{}", std::process::id())).join("GARMIN");
         std::fs::create_dir_all(&garmin).unwrap();
@@ -1365,7 +1682,7 @@ mod tests {
         let track = route.track(&tab.legs);
         tab.add(route);
         let mut dir = garmin.join("NewFiles").display().to_string();
-        tab.send_to_watch(&track, &mut dir);
+        assert!(tab.send_to_watch(&track, &mut dir));
         assert!(tab.status.starts_with("Envoyé"), "{}", tab.status);
         let bytes = std::fs::read(garmin.join("NewFiles/Trace_For_t_1.fit")).unwrap();
         assert!(fitparser::from_bytes(&bytes).is_ok());

@@ -149,6 +149,9 @@ pub enum Node {
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Workout {
+    /// Reconnaît la séance d'un tracé même si elle change de nom. 0 hors de la bibliothèque.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub id: u64,
     pub name: String,
     #[serde(default)]
     pub sport: Sport,
@@ -156,6 +159,10 @@ pub struct Workout {
     /// Fichier de la montre dont provient cet entraînement : il sera remplacé à l'export.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub watch_file: Option<std::path::PathBuf>,
+}
+
+fn is_zero(id: &u64) -> bool {
+    *id == 0
 }
 
 /// Totaux estimés d'un entraînement.
@@ -171,7 +178,7 @@ pub struct Summary {
 
 impl Workout {
     pub fn new(name: impl Into<String>) -> Self {
-        Self { name: name.into(), sport: Sport::Running, nodes: Vec::new(), watch_file: None }
+        Self { id: 0, name: name.into(), sport: Sport::Running, nodes: Vec::new(), watch_file: None }
     }
 
     /// Nouvelle séance de musculation, avec une première série à adapter.
@@ -196,6 +203,7 @@ impl Workout {
 
     pub fn example() -> Self {
         Self {
+            id: 0,
             name: "Fractionné 10x400".into(),
             sport: Sport::Running,
             nodes: vec![
@@ -240,7 +248,7 @@ impl Workout {
 const SECONDS_PER_REP: f64 = 3.0;
 
 /// Vitesse moyenne (m/s) visée par une cible, si elle est connue.
-fn target_speed(target: &Target) -> Option<f64> {
+pub fn target_speed(target: &Target) -> Option<f64> {
     match *target {
         Target::Pace { fast, slow } if fast + slow > 0 => Some(2000.0 / (fast + slow) as f64),
         Target::Speed { min, max } if min + max > 0.0 => Some((min + max) as f64 / 2.0 / 3.6),

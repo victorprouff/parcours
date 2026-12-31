@@ -21,6 +21,8 @@ const REPEAT_GAIN: f64 = 12.0;
 const MAX_REPEATS: u32 = 12;
 /// Ce que coûte chaque répétition à l'intérêt d'une boucle.
 const REPEAT_COST: f64 = 0.015;
+/// Détour accepté, en mètres, pour éviter un mètre de montée quand le dénivelé est limité.
+const GENTLE_COST: f32 = 15.0;
 /// Longueur habituelle d'un trajet rapportée à la ligne droite.
 const DETOUR: f64 = 1.25;
 
@@ -37,12 +39,60 @@ pub enum Size {
     Seconds(f64),
 }
 
+/// Dénivelé positif accepté, en mètres. Bornes égales : on vise cette valeur au plus près.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct ClimbRange {
+    pub min: f64,
+    pub max: f64,
+}
+
+impl ClimbRange {
+    pub const ANY: Self = Self { min: 0.0, max: f64::INFINITY };
+
+    pub fn about(climb: f64) -> Self {
+        Self { min: climb, max: climb }
+    }
+
+    /// Entre deux valeurs, données dans n'importe quel ordre.
+    pub fn between(a: f64, b: f64) -> Self {
+        Self { min: a.min(b), max: a.max(b) }
+    }
+
+    /// Vrai s'il s'agit d'une valeur à approcher plutôt que de limites à respecter.
+    pub fn is_exact(&self) -> bool {
+        self.min == self.max
+    }
+
+    pub fn contains(&self, up: f64) -> bool {
+        (self.min..=self.max).contains(&up)
+    }
+
+    /// Écart relatif à la limite la plus proche, compté double si c'en est vraiment une.
+    /// Sous 100 m, quelques mètres ne comptent guère.
+    fn error(&self, up: f64) -> f64 {
+        let weight = if self.is_exact() { 1.0 } else { 2.0 };
+        if up < self.min {
+            weight * (self.min - up) / self.min.max(100.0)
+        } else if up > self.max {
+            weight * (up - self.max) / self.max.max(100.0)
+        } else {
+            0.0
+        }
+    }
+
+    /// Un peu à l'intérieur des limites : les altitudes exactes, relevées à la fin, changent
+    /// légèrement le dénivelé.
+    fn tightened(&self) -> Self {
+        let inner = Self { min: self.min * 1.04, max: self.max * 0.96 };
+        if inner.min < inner.max { inner } else { Self::about(if self.is_exact() { self.min } else { (self.min + self.max) / 2.0 }) }
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct Goal {
     pub start: Pos,
     pub size: Size,
-    /// Dénivelé positif, en mètres.
-    pub climb: f64,
+    pub climb: ClimbRange,
     /// Allure sur le plat, en secondes par kilomètre.
     pub pace: u32,
 }
@@ -58,14 +108,14 @@ impl Goal {
 
     /// Écart à ce qui est demandé, en taille et en dénivelé.
     fn error(&self, meters: f64, up: f64) -> f64 {
-        1.5 * (self.ratio(meters, up) - 1.0).abs() + climb_error(self, up)
+        1.5 * (self.ratio(meters, up) - 1.0).abs() + self.climb.error(up)
     }
 
-    /// Distance visée, si le dénivelé voulu est atteint.
+    /// Distance visée, si le plus petit dénivelé accepté est atteint.
     pub fn meters(&self) -> f64 {
         match self.size {
             Size::Meters(m) => m,
-            Size::Seconds(s) => (s / self.pace as f64 - self.climb / 100.0) * 1000.0,
+            Size::Seconds(s) => (s / self.pace as f64 - self.climb.min / 100.0) * 1000.0,
         }
     }
 }
@@ -111,6 +161,8 @@ enum Stop {
 /// Esquisse et ce qu'elle vaut.
 struct Sketch {
     stops: Vec<Stop>,
+    /// Vrai si le trajet contourne les côtes.
+    gentle: bool,
     path: Vec<u32>,
     score: f64,
     ratio: f64,
@@ -160,7 +212,8 @@ pub fn generate(
     if away > 500.0 {
         return Err("aucun chemin à moins de 500 m du départ".into());
     }
-    let mut search = Search { goal, net, router: Router::new(net), start, climbs: vec![], random: Random(0x9E37_79B9_7F4A_7C15) };
+    let aim = Goal { climb: goal.climb.tightened(), ..*goal };
+    let mut search = Search { goal: &aim, net, router: Router::new(net), start, climbs: vec![], random: Random(0x9E37_79B9_7F4A_7C15) };
     search.climbs = search.find_climbs();
 
     let began = Instant::now();
@@ -174,11 +227,18 @@ pub fn generate(
         Ok(done < 1.0)
     };
     let mut sketches: Vec<Sketch> = Vec::new();
-    for stops in search.first_ideas() {
-        if !go_on()? {
-            break;
+    // Avec un dénivelé maximal, chaque idée est aussi essayée en contournant les côtes.
+    let limited = !goal.climb.is_exact() && goal.climb.max.is_finite();
+    'ideas: for stops in search.first_ideas() {
+        for gentle in [false, true] {
+            if gentle && !limited {
+                continue;
+            }
+            if !go_on()? {
+                break 'ideas;
+            }
+            sketches.extend(search.draw(stops.clone(), gentle));
         }
-        sketches.extend(search.draw(stops));
     }
     if sketches.is_empty() {
         return Err("aucune boucle possible depuis ce départ".into());
@@ -189,7 +249,7 @@ pub fn generate(
         sketches.sort_by(|a, b| a.score.total_cmp(&b.score));
         let i = if search.random.next() < 0.75 { search.random.below(12.min(sketches.len())) } else { search.random.below(sketches.len()) };
         let stops = search.vary(&sketches[i]);
-        if let Some(better) = search.draw(stops)
+        if let Some(better) = search.draw(stops, sketches[i].gentle)
             && better.score < sketches[i].score
         {
             sketches[i] = better;
@@ -212,7 +272,7 @@ pub fn generate(
     for (_, mut raw) in finalists {
         refine(&mut raw.points);
         let Some(simple) = propose(goal, &raw, None) else { continue };
-        if let Some((_, repeat)) = best_repeat(goal, &raw.points, simple.meters, simple.climb) {
+        if let Some((_, repeat)) = best_repeat(&aim, &raw.points, simple.meters, simple.climb) {
             found.extend(propose(goal, &raw, Some(repeat)));
         }
         found.push(simple);
@@ -297,6 +357,10 @@ impl Search<'_> {
                 ideas.push(stops.collect());
             }
         }
+        // Aucun dénivelé exigé : les côtes n'ont pas la priorité.
+        if self.goal.climb.min == 0.0 {
+            ideas.reverse();
+        }
         ideas
     }
 
@@ -345,7 +409,8 @@ impl Search<'_> {
     }
 
     /// Trace une esquisse sur les chemins et l'évalue. `None` si c'est impossible.
-    fn draw(&mut self, stops: Vec<Stop>) -> Option<Sketch> {
+    fn draw(&mut self, stops: Vec<Stop>, gentle: bool) -> Option<Sketch> {
+        self.router.climb_cost = if gentle { GENTLE_COST } else { 0.0 };
         let mut path = vec![self.start];
         let ok = stops.iter().all(|stop| match *stop {
             Stop::Via(n) => self.router.extend(&mut path, n, false),
@@ -367,7 +432,7 @@ impl Search<'_> {
         {
             (best, kept) = (Some(other), short);
         }
-        best.map(|(score, ratio)| Sketch { stops, path: kept, score, ratio })
+        best.map(|(score, ratio)| Sketch { stops, gentle, path: kept, score, ratio })
     }
 
     /// Intérêt et rapport de taille d'un trajet, avec sa meilleure montée répétée au besoin.
@@ -439,13 +504,17 @@ fn pick(goal: &Goal, mut found: Vec<Proposal>) -> Vec<Proposal> {
     }
     found.retain(Proposal::fits);
     let limit = found[0].score + 0.4;
-    let climb_limit = (climb_error(goal, found[0].climb) + 0.08).max(0.15);
+    // Des limites sont faites pour être respectées, dès lors que c'est possible.
+    if !goal.climb.is_exact() && found.iter().any(|p| goal.climb.contains(p.climb)) {
+        found.retain(|p| goal.climb.contains(p.climb));
+    }
+    let climb_limit = (goal.climb.error(found[0].climb) + 0.08).max(0.15);
     let mut kept: Vec<(HashSet<(i64, i64)>, Proposal)> = Vec::new();
     for p in found {
         if kept.len() == 3 || p.score > limit {
             break;
         }
-        if climb_error(goal, p.climb) > climb_limit {
+        if goal.climb.error(p.climb) > climb_limit {
             continue;
         }
         let cells = cells(p.legs.values().flatten());
@@ -454,11 +523,6 @@ fn pick(goal: &Goal, mut found: Vec<Proposal>) -> Vec<Proposal> {
         }
     }
     kept.into_iter().map(|(_, p)| p).collect()
-}
-
-/// Écart relatif au dénivelé voulu. Sous 100 m, quelques mètres ne comptent guère.
-fn climb_error(goal: &Goal, up: f64) -> f64 {
-    (up - goal.climb).abs() / goal.climb.max(100.0)
 }
 
 /// Montée à refaire : indices du bas et du haut dans la boucle.
@@ -472,7 +536,7 @@ struct Repeat {
 /// Intérêt et nombre de répétitions d'une montée qui complèterait au mieux une boucle.
 /// `None` si le dénivelé est déjà là.
 fn repeat_score(goal: &Goal, meters: f64, up: f64, length: f64, gain: f64) -> Option<(f64, u32)> {
-    let wanted = (((goal.climb - up) / gain).round().max(0.0) as u32).min(MAX_REPEATS);
+    let wanted = (((goal.climb.min - up) / gain).ceil().max(0.0) as u32).min(MAX_REPEATS);
     (1..=wanted)
         .map(|times| {
             let (d, u) = (meters + 2.0 * length * times as f64, up + gain * times as f64);
@@ -493,7 +557,7 @@ fn single_track(points: &[Point]) -> Option<Track> {
 /// La montée de la boucle qui, répétée, approche le mieux ce qui est demandé, et son intérêt.
 fn best_repeat(goal: &Goal, points: &[Point], meters: f64, up: f64) -> Option<(f64, Repeat)> {
     // Déjà trop long, ou assez de dénivelé : répéter ne ferait qu'éloigner du but.
-    if goal.climb - up < REPEAT_GAIN / 2.0 || goal.ratio(meters, up) > 1.0 + SIZE_TOLERANCE {
+    if goal.climb.min - up < REPEAT_GAIN / 2.0 || goal.ratio(meters, up) > 1.0 + SIZE_TOLERANCE {
         return None;
     }
     let track = single_track(points)?;
@@ -616,7 +680,7 @@ mod tests {
     }
 
     fn goal(km: f64, climb: f64) -> Goal {
-        Goal { start: start(), size: Size::Meters(km * 1000.0), climb, pace: 390 }
+        Goal { start: start(), size: Size::Meters(km * 1000.0), climb: ClimbRange::about(climb), pace: 390 }
     }
 
     fn search(goal: &Goal, height: impl Fn(f64, f64) -> f64) -> Vec<Proposal> {
@@ -642,7 +706,7 @@ mod tests {
     fn finds_the_only_hill() {
         let goal = Goal { size: Size::Seconds(3600.0), ..goal(0.0, 200.0) };
         let list = search(&goal, bump(900.0, 900.0, 57.0, 600.0));
-        assert!(climb_error(&goal, list[0].climb) < 0.12, "{}", list[0].climb);
+        assert!(goal.climb.error(list[0].climb) < 0.12, "{}", list[0].climb);
         assert!(list[0].repeats > 0 && list[0].route.name.contains("montée ×"));
     }
 
@@ -652,8 +716,39 @@ mod tests {
         let goal = goal(12.0, 500.0);
         let list = search(&goal, hills);
         assert_eq!(list.len(), 3, "du choix");
-        assert!(list.iter().all(|p| climb_error(&goal, p.climb) < 0.12 && p.repeats <= 1));
+        assert!(list.iter().all(|p| goal.climb.error(p.climb) < 0.12 && p.repeats <= 1));
         assert!(list[0].route.waypoints.len() >= 6, "découpée en tronçons modifiables");
+    }
+
+    /// Relief où une boucle de 12 km peut aussi bien rester plate que monter beaucoup.
+    fn half_hilly(x: f64, y: f64) -> f64 {
+        if x > 0.0 { 60.0 * (1.0 - (x / 250.0).cos()) * (1.0 + 0.3 * (y / 400.0).sin()) } else { 0.0 }
+    }
+
+    #[test]
+    fn open_climb_limits() {
+        let ranges = [
+            ClimbRange { min: 0.0, max: 150.0 },
+            ClimbRange { min: 700.0, max: f64::INFINITY },
+            ClimbRange::between(500.0, 300.0),
+        ];
+        for climb in ranges {
+            let list = search(&Goal { climb, ..goal(12.0, 0.0) }, half_hilly);
+            assert!(list.iter().all(|p| climb.contains(p.climb)), "{climb:?}");
+        }
+        let free = search(&Goal { climb: ClimbRange::ANY, ..goal(12.0, 0.0) }, half_hilly);
+        assert!(free.iter().all(|p| p.repeats == 0), "rien à compléter");
+    }
+
+    #[test]
+    fn climb_ranges() {
+        let range = ClimbRange::between(1000.0, 400.0);
+        assert_eq!((range.error(700.0), range.error(200.0), range.error(1100.0)), (0.0, 1.0, 0.2));
+        assert_eq!(ClimbRange::ANY.error(5000.0), 0.0);
+        assert_eq!(ClimbRange::ANY.tightened(), ClimbRange::ANY);
+        assert_eq!(ClimbRange::about(300.0).tightened(), ClimbRange::about(300.0));
+        // Limites trop proches pour être resserrées : on vise le milieu.
+        assert_eq!(ClimbRange::between(500.0, 510.0).tightened(), ClimbRange::about(505.0));
     }
 
     #[test]
@@ -676,7 +771,7 @@ mod tests {
 
     #[test]
     fn time_goal_distance() {
-        let goal = Goal { size: Size::Seconds(5400.0), climb: 300.0, pace: 360, ..goal(0.0, 0.0) };
+        let goal = Goal { size: Size::Seconds(5400.0), climb: ClimbRange::about(300.0), pace: 360, ..goal(0.0, 0.0) };
         assert!((goal.meters() - 12_000.0).abs() < 1.0);
     }
 
