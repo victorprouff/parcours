@@ -2,6 +2,7 @@
 
 use crate::course::{Turn, Turns};
 use crate::model::Workout;
+use crate::plan::Paces;
 use crate::route::{LegKey, Legs, Point, Route};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
@@ -27,6 +28,25 @@ impl Default for Library {
     }
 }
 
+impl Library {
+    /// Ajoute un entraînement, avec un identifiant à lui, et renvoie son index.
+    pub fn add(&mut self, workout: Workout) -> usize {
+        self.workouts.push(Workout { id: 0, ..workout });
+        self.identify();
+        self.workouts.len() - 1
+    }
+
+    /// Donne un identifiant aux entraînements qui n'en ont pas. L'heure évite de reprendre celui
+    /// d'un entraînement supprimé, dont un tracé pourrait encore se souvenir.
+    pub fn identify(&mut self) {
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(1, |d| d.as_millis() as u64);
+        let first = self.workouts.iter().map(|w| w.id + 1).max().unwrap_or(1).max(now);
+        for (id, w) in (first..).zip(self.workouts.iter_mut().filter(|w| w.id == 0)) {
+            w.id = id;
+        }
+    }
+}
+
 fn data_path(name: &str) -> Option<PathBuf> {
     Some(dirs::data_dir()?.join("parcours").join(name))
 }
@@ -46,6 +66,9 @@ pub struct RoutesFile {
     turns: Vec<(LegKey, Vec<Turn>)>,
     /// Dernière vue de la carte : longitude, latitude, zoom.
     pub view: Option<(f64, f64, f64)>,
+    /// Allures sur le plat par zone cardio.
+    #[serde(default)]
+    pub paces: Option<Paces>,
 }
 
 impl RoutesFile {
@@ -54,7 +77,7 @@ impl RoutesFile {
         let used: std::collections::HashSet<LegKey> = routes.iter().flat_map(Route::leg_keys).collect();
         let turns = used.iter().filter_map(|k| Some((*k, turns.get(k)?.clone()))).collect();
         let legs = used.into_iter().filter_map(|k| Some((k, legs.get(&k)?.clone()))).collect();
-        Self { routes: routes.to_vec(), legs, turns, view }
+        Self { routes: routes.to_vec(), legs, turns, view, paces: None }
     }
 
     pub fn turns(&mut self) -> Turns {
@@ -167,6 +190,16 @@ mod tests {
         assert_eq!(old.templates, vec![Workout::trail_strength()]);
         let emptied: Library = serde_json::from_str(r#"{"workouts":[],"templates":[],"export_dir":""}"#).unwrap();
         assert!(emptied.templates.is_empty());
+    }
+
+    #[test]
+    fn workouts_get_distinct_ids() {
+        let mut lib: Library = serde_json::from_str(r#"{"workouts":[{"name":"a","nodes":[]},{"name":"b","nodes":[]}],"export_dir":""}"#).unwrap();
+        lib.identify();
+        let copy = lib.workouts[0].clone();
+        assert_eq!(lib.add(copy), 2);
+        let ids: std::collections::HashSet<u64> = lib.workouts.iter().map(|w| w.id).collect();
+        assert!(ids.len() == 3 && !ids.contains(&0));
     }
 
     #[test]

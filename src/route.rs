@@ -106,11 +106,14 @@ pub struct Route {
     pub waypoints: Vec<Waypoint>,
     /// Allure sur le plat, en secondes par kilomètre.
     pub pace: u32,
+    /// Séance à courir sur ce tracé (`Workout::id`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workout: Option<u64>,
 }
 
 impl Route {
     pub fn new(name: impl Into<String>) -> Self {
-        Self { name: name.into(), waypoints: Vec::new(), pace: 390 }
+        Self { name: name.into(), waypoints: Vec::new(), pace: 390, workout: None }
     }
 
     /// Crée un tracé à partir des points d'un fichier, découpés en tronçons d'environ 1 km :
