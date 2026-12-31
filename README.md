@@ -35,7 +35,8 @@ dessiner des tracés sur une carte, avec leur dénivelé, et de les exporter en 
 - Clic pour ajouter un point : le tracé suit les chemins, ou va en ligne droite.
   Glisser un point ou le tracé pour l'ajuster, clic droit sur un point pour le supprimer.
 - Cliquer sur un point existant y fait repasser (boucle, aller-retour).
-- Génération de boucles : choisis un départ, une distance ou une durée et un dénivelé,
+- Génération de boucles : choisis un départ, une distance ou une durée, et un dénivelé
+  (libre, environ, au plus, au moins ou entre deux valeurs),
   et l'app en propose jusqu'à trois, à 10 % près sur la distance ou la durée, à ajuster
   ensuite. Là où le relief manque, elle répète une montée, et prévient si ça ne suffit pas.
 - Séance et tracé ensemble : « Créer un tracé » depuis une séance de course cherche une boucle

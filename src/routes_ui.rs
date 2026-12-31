@@ -3,7 +3,7 @@
 use crate::app::undo_redo;
 use crate::course::{self, Turn, Turns};
 use crate::fit;
-use crate::generator::{self, Goal, Proposal, Size};
+use crate::generator::{self, ClimbRange, Goal, Proposal, Size};
 use crate::geo::{self, Job, NetworkCache, Place};
 use crate::gpx;
 use crate::history::History;
@@ -70,13 +70,40 @@ enum Event {
     Proposals(Arc<AtomicBool>, Result<Vec<Proposal>, String>),
 }
 
+/// Façon de demander un dénivelé.
+#[derive(Clone, Copy, PartialEq)]
+enum ClimbChoice {
+    Any,
+    About,
+    AtMost,
+    AtLeast,
+    Between,
+}
+
+impl ClimbChoice {
+    const ALL: [Self; 5] = [Self::Any, Self::About, Self::AtMost, Self::AtLeast, Self::Between];
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Any => "libre",
+            Self::About => "environ",
+            Self::AtMost => "au plus",
+            Self::AtLeast => "au moins",
+            Self::Between => "entre",
+        }
+    }
+}
+
 /// Réglages et résultats de la recherche de boucles.
 struct GeneratorPanel {
     start: Option<Pos>,
     by_time: bool,
     km: f64,
     minutes: u32,
+    climb_choice: ClimbChoice,
     climb: f64,
+    /// Seconde limite de « entre ».
+    climb_max: f64,
     pace: u32,
     /// Recherche en cours : le mettre à vrai l'arrête. Sert aussi à reconnaître ses réponses.
     running: Option<Arc<AtomicBool>>,
@@ -92,7 +119,14 @@ struct GeneratorPanel {
 impl GeneratorPanel {
     fn goal(&self, start: Pos) -> Goal {
         let size = if self.by_time { Size::Seconds(self.minutes as f64 * 60.0) } else { Size::Meters(self.km * 1000.0) };
-        Goal { start, size, climb: self.climb, pace: self.pace }
+        let climb = match self.climb_choice {
+            ClimbChoice::Any => ClimbRange::ANY,
+            ClimbChoice::About => ClimbRange::about(self.climb),
+            ClimbChoice::AtMost => ClimbRange { min: 0.0, max: self.climb },
+            ClimbChoice::AtLeast => ClimbRange { min: self.climb, max: f64::INFINITY },
+            ClimbChoice::Between => ClimbRange::between(self.climb, self.climb_max),
+        };
+        Goal { start, size, climb, pace: self.pace }
     }
 
     /// Ce qui manque aux propositions par rapport à la demande, s'il y a lieu.
@@ -103,9 +137,18 @@ impl GeneratorPanel {
             let what = if self.by_time { "durée" } else { "distance" };
             return Some(format!("⚠ Aucune boucle de la bonne {what} depuis ce départ : voici la moins éloignée. Essaie un autre départ."));
         }
-        let up = self.proposals.iter().map(|p| p.climb).fold(0.0, f64::max);
-        (up < goal.climb * 0.85).then(|| {
-            format!("⚠ Pas assez de relief à portée de ce départ : {up:.0} m de D+ au mieux au lieu de {:.0}. Essaie un départ plus vallonné.", goal.climb)
+        let ClimbRange { min, max } = goal.climb;
+        // Une valeur approximative laisse de la marge, pas une limite.
+        let margin = if goal.climb.is_exact() { 0.15 } else { 0.0 };
+        let most = self.proposals.iter().map(|p| p.climb).fold(0.0, f64::max);
+        if most < min * (1.0 - margin) {
+            return Some(format!(
+                "⚠ Pas assez de relief à portée de ce départ : {most:.0} m de D+ au mieux au lieu de {min:.0}. Essaie un départ plus vallonné."
+            ));
+        }
+        let least = self.proposals.iter().map(|p| p.climb).fold(f64::MAX, f64::min);
+        (!goal.climb.is_exact() && least > max).then(|| {
+            format!("⚠ Trop de relief autour de ce départ : {least:.0} m de D+ au minimum au lieu de {max:.0}. Essaie un départ plus plat.")
         })
     }
 
@@ -500,7 +543,9 @@ impl RoutesTab {
             by_time: false,
             km: 12.0,
             minutes: 90,
+            climb_choice: ClimbChoice::About,
             climb: 300.0,
+            climb_max: 600.0,
             pace: current.map_or(Route::new("").pace, |r| r.pace),
             running: None,
             progress: 0.0,
@@ -798,7 +843,19 @@ impl RoutesTab {
                     ui.add(DragValue::new(&mut g.km).range(2.0..=60.0).speed(0.1).max_decimals(1).suffix(" km"));
                 }
                 ui.label("D+");
-                ui.add(DragValue::new(&mut g.climb).range(0.0..=3000.0).speed(5.0).max_decimals(0).suffix(" m"));
+                egui::ComboBox::from_id_salt("denivele").width(80.0).selected_text(g.climb_choice.label()).show_ui(ui, |ui| {
+                    for choice in ClimbChoice::ALL {
+                        ui.selectable_value(&mut g.climb_choice, choice, choice.label());
+                    }
+                });
+                let meters = |value| DragValue::new(value).range(0.0..=3000.0).speed(5.0).max_decimals(0).suffix(" m");
+                if g.climb_choice != ClimbChoice::Any {
+                    ui.add(meters(&mut g.climb));
+                }
+                if g.climb_choice == ClimbChoice::Between {
+                    ui.label("et");
+                    ui.add(meters(&mut g.climb_max));
+                }
                 if g.workout.is_some() {
                     paces_menu(ui, &mut paces);
                 } else {
@@ -1564,6 +1621,23 @@ mod tests {
         assert!(r.tab.generator.is_none());
         assert_eq!((r.tab.routes.len(), r.tab.selected), (2, 1));
         assert!(r.tab.routes[1].is_loop() && r.tab.routes[1].track(&r.tab.legs).complete);
+    }
+
+    #[test]
+    fn climb_choices() {
+        let mut r = Robot::new();
+        r.tab.open_generator();
+        let g = r.tab.generator.as_mut().unwrap();
+        (g.climb, g.climb_max) = (1000.0, 400.0);
+        let start = Pos::new(6.0, 48.0);
+        let ranges = ClimbChoice::ALL.map(|choice| {
+            g.climb_choice = choice;
+            let range = g.goal(start).climb;
+            (range.min, range.max)
+        });
+        let inf = f64::INFINITY;
+        assert_eq!(ranges, [(0.0, inf), (1000.0, 1000.0), (0.0, 1000.0), (1000.0, inf), (400.0, 1000.0)]);
+        r.frame(vec![]);
     }
 
     #[test]

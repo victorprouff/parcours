@@ -279,7 +279,7 @@ fn parse_place(feature: &Value) -> Option<Place> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::generator::Size;
+    use crate::generator::{ClimbRange, Size};
     use crate::route::{Legs, Route, climb};
 
     #[test]
@@ -300,10 +300,10 @@ mod tests {
     }
 
     /// De vraies recherches : `cargo test -- --ignored --nocapture`.
-    fn check_generator(start: Pos, size: Size, climb: f64) -> Vec<Proposal> {
+    fn check_generator(cache: &NetworkCache, start: Pos, size: Size, climb: ClimbRange) -> Vec<Proposal> {
         let goal = Goal { start, size, climb, pace: 390 };
         let began = std::time::Instant::now();
-        let list = find_loops(&goal, &NetworkCache::default(), |_| true).unwrap();
+        let list = find_loops(&goal, cache, |_| true).unwrap();
         println!("{:.0} s de recherche", began.elapsed().as_secs_f32());
         for p in &list {
             let minutes = crate::route::estimated_time(goal.pace, p.meters, p.climb) / 60.0;
@@ -317,14 +317,24 @@ mod tests {
     #[test]
     #[ignore]
     fn online_generator_hills() {
-        let list = check_generator(Pos::new(7.02, 48.04), Size::Meters(15_000.0), 800.0);
+        let list = check_generator(&NetworkCache::default(), Pos::new(7.02, 48.04), Size::Meters(15_000.0), ClimbRange::about(800.0));
         assert!((list[0].climb - 800.0).abs() < 120.0);
     }
 
     #[test]
     #[ignore]
+    fn online_generator_limits() {
+        let (start, cache) = (Pos::new(7.02, 48.04), NetworkCache::default());
+        for climb in [ClimbRange { min: 0.0, max: 600.0 }, ClimbRange { min: 800.0, max: f64::INFINITY }, ClimbRange::between(400.0, 1000.0), ClimbRange::ANY] {
+            println!("{climb:?}");
+            assert!(check_generator(&cache, start, Size::Meters(15_000.0), climb).iter().all(|p| climb.contains(p.climb)));
+        }
+    }
+
+    #[test]
+    #[ignore]
     fn online_generator_flat() {
-        let list = check_generator(Pos::new(2.60, 48.40), Size::Meters(15_000.0), 300.0);
+        let list = check_generator(&NetworkCache::default(), Pos::new(2.60, 48.40), Size::Meters(15_000.0), ClimbRange::about(300.0));
         assert!((list[0].climb - 300.0).abs() < 45.0);
     }
 
