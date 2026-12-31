@@ -1,7 +1,8 @@
 //! Historique d'annulation du document (entraînement ou tracé) ouvert dans un éditeur.
 
 use crate::model::Workout;
-use std::path::Path;
+use crate::route::Route;
+use std::path::{Path, PathBuf};
 
 const MAX_UNDOS: usize = 100;
 
@@ -102,13 +103,31 @@ impl<T: Clone + PartialEq, Id: Copy + PartialEq> History<T, Id> {
     }
 }
 
-impl<Id> History<Workout, Id> {
+/// Document qui peut provenir d'un fichier de la montre.
+pub trait FromWatch {
+    fn watch_file(&mut self) -> &mut Option<PathBuf>;
+}
+
+impl FromWatch for Workout {
+    fn watch_file(&mut self) -> &mut Option<PathBuf> {
+        &mut self.watch_file
+    }
+}
+
+impl FromWatch for Route {
+    fn watch_file(&mut self) -> &mut Option<PathBuf> {
+        &mut self.watch_file
+    }
+}
+
+impl<T: FromWatch, Id> History<T, Id> {
     /// Oublie le lien vers un fichier retiré de la montre, pour qu'annuler ne le rétablisse pas.
     pub fn forget_watch_file(&mut self, path: &Path) {
         let seen = self.seen.iter_mut().map(|(w, _)| w);
         for w in self.undos.iter_mut().chain(&mut self.redos).chain(&mut self.current).chain(seen) {
-            if w.watch_file.as_deref() == Some(path) {
-                w.watch_file = None;
+            let file = w.watch_file();
+            if file.as_deref() == Some(path) {
+                *file = None;
             }
         }
     }
