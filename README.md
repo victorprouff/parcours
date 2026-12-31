@@ -37,6 +37,7 @@ dessiner des tracés sur une carte, avec leur dénivelé, et de les exporter en 
 - Cliquer sur un point existant y fait repasser (boucle, aller-retour).
 - Profil d'altitude lié à la carte : distance, altitude et pente sous la souris.
 - Distance, D+, D− et durée estimée (100 m de montée comptent comme 1 km de plat).
+- Envoi sur la montre par USB, avec des repères aux bifurcations et aux sommets.
 - Import et export `.gpx`, annuler / rétablir.
 - Sauvegarde automatique (`<données utilisateur>/parcours/traces.json`).
 
@@ -85,6 +86,17 @@ Pour une séance :
 3. Clique sur **Exporter en .fit**, puis éjecte la montre : elle importe le fichier
    dans `GARMIN/Workouts` et l'entraînement apparaît dans le menu Entraînements.
 
+Pour un tracé :
+
+1. Branche la montre et clique sur **Envoyer sur la montre**, puis éjecte-la.
+2. Sur la montre (Instinct 2) : GPS, choisis une activité, maintiens MENU, puis
+   Navigation › Parcours, choisis le tracé et lance-le.
+3. La montre prévient quand on s'éloigne du tracé. Selon le manuel, ces alertes et les
+   indications de virage se règlent dans MENU › Navigation › Alertes.
+
+La montre n'affiche que le tracé, pas les chemins. Les repères de virage n'existent que
+pour les tronçons qui suivent les chemins, pas pour l'intérieur d'un tracé importé.
+
 ## Publier une version
 
 Mets à jour `version` dans `Cargo.toml` et fusionne sur `main`, puis pose le tag
@@ -114,5 +126,6 @@ l'application macOS (Intel et Apple Silicon), et les attache à une Release GitH
 - `src/geo.rs` : services en ligne (chemins, altitudes, lieux) ; `cargo test -- --ignored`
   les interroge pour de vrai.
 - `src/gpx.rs` : lecture et écriture GPX.
+- `src/course.rs` : repères et fichier FIT « course » pour la montre.
 - `packaging/` : installation Linux et paquet macOS ; `assets/` : icône.
 - `examples/dump.rs` : affiche le contenu d'un fichier `.fit` (`cargo run --example dump -- fichier.fit`).

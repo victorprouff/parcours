@@ -1,6 +1,8 @@
 //! Onglet « Tracés » : carte, points de passage, profil d'altitude, import et export GPX.
 
 use crate::app::undo_redo;
+use crate::course::{self, Turn, Turns};
+use crate::fit;
 use crate::geo::{self, Job, Place};
 use crate::gpx;
 use crate::history::History;
@@ -8,6 +10,7 @@ use crate::route::{self, LegKey, LegKind, Legs, Point, Pos, Route, Track};
 use crate::storage::{self, RoutesFile};
 use eframe::egui::{self, Align2, Color32, DragPanButtons, DragValue, FontId, Pos2, Rect, RichText, Sense, Shape, Stroke, vec2};
 use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
 use std::sync::mpsc::{Receiver, Sender, channel};
 use walkers::{HttpOptions, HttpTiles, Map, MapMemory, MercatorProjection, Projector, TileId, lon_lat, sources};
 
@@ -43,7 +46,7 @@ impl sources::TileUrls for PlanIgn {
 
 /// Ce que les autres fils renvoient à l'interface.
 enum Event {
-    Leg(LegKey, Result<Vec<Point>, String>),
+    Leg(LegKey, Result<(Vec<Point>, Vec<Turn>), String>),
     Places(Result<Vec<Place>, String>),
     /// Nom du fichier et contenu.
     Import(String, Result<String, String>),
@@ -61,6 +64,7 @@ enum Target {
 pub struct RoutesTab {
     routes: Vec<Route>,
     legs: Legs,
+    turns: Turns,
     selected: usize,
     history: History<Route, egui::Id>,
     /// Tracé auquel s'applique `history` : son index et le nombre de tracés.
@@ -110,6 +114,7 @@ impl RoutesTab {
         let _ = memory.set_zoom(view.2);
         Self {
             legs: file.legs(),
+            turns: file.turns(),
             saved: (file.routes.clone(), view),
             routes: file.routes,
             selected: 0,
@@ -171,7 +176,7 @@ impl RoutesTab {
             return;
         }
         let view = self.view();
-        match storage::save_routes(&RoutesFile::new(&self.routes, &self.legs, Some(view))) {
+        match storage::save_routes(&RoutesFile::new(&self.routes, &self.legs, &self.turns, Some(view))) {
             Ok(()) => {
                 self.saved = (self.routes.clone(), view);
                 self.legs_changed = false;
@@ -205,7 +210,10 @@ impl RoutesTab {
                 && !self.failed.contains_key(key)
                 && match self.legs.get(key) {
                     None => true,
-                    Some(points) => !self.tried.contains(key) && points.iter().any(|p| p.ele.is_none()),
+                    Some(points) => {
+                        let no_turns = key.kind == LegKind::Trail && !self.turns.contains_key(key);
+                        !self.tried.contains(key) && (no_turns || points.iter().any(|p| p.ele.is_none()))
+                    }
                 }
         });
         let Some(key) = next else { return };
@@ -221,10 +229,13 @@ impl RoutesTab {
                     self.in_flight = None;
                     self.tried.insert(key);
                     match result {
-                        Ok(points) => {
+                        Ok((points, turns)) => {
                             self.legs.insert(key, points);
+                            self.turns.insert(key, turns);
                             self.legs_changed = true;
                         }
+                        // Un simple complément a échoué : le tronçon déjà connu reste valable.
+                        Err(_) if self.legs.contains_key(&key) => {}
                         Err(e) => {
                             self.failed.insert(key, e);
                         }
@@ -279,6 +290,32 @@ impl RoutesTab {
         });
     }
 
+    /// Dépose le tracé ouvert dans `NewFiles`, que la montre importe une fois débranchée.
+    fn send_to_watch(&mut self, track: &Track, export_dir: &mut String) {
+        let Some(route) = self.routes.get(self.selected) else { return };
+        // Le dossier réglé dans l'onglet Séances, sauf si ce n'est pas (ou plus) celui d'une montre.
+        let known = PathBuf::from(export_dir.trim());
+        let dir = if !export_dir.trim().is_empty() && known.parent().is_some_and(|p| p.is_dir()) {
+            known
+        } else if let Some(found) = storage::detect_watch() {
+            *export_dir = found.display().to_string();
+            found
+        } else {
+            self.status = "Montre introuvable : branche-la en USB, puis réessaie.".into();
+            return;
+        };
+        let markers = course::markers(route, track, &self.turns);
+        let bytes = course::encode(route, track, &markers, std::time::SystemTime::now());
+        // Préfixe : une séance de même nom ne doit pas être écrasée.
+        let name = format!("Trace_{}.fit", fit::safe_name(&route.name).unwrap_or("sans_nom".into()));
+        self.status = match storage::export(&dir, &name, &bytes) {
+            Ok(path) => {
+                format!("Envoyé avec {} repères : {}. Débranche la montre pour qu'elle l'importe.", markers.len(), path.display())
+            }
+            Err(e) => format!("Échec de l'envoi : {e}"),
+        };
+    }
+
     // -----------------------------------------------------------------------
     // Interface
 
@@ -304,7 +341,7 @@ impl RoutesTab {
         let _ = self.memory.set_zoom(zoom.clamp(3.0, 16.0));
     }
 
-    pub fn show(&mut self, ui: &mut egui::Ui) {
+    pub fn show(&mut self, ui: &mut egui::Ui, export_dir: &mut String) {
         self.receive();
         egui::Panel::left("traces").default_size(220.0).show(ui, |ui| self.list_panel(ui));
         let key = (self.selected, self.routes.len());
@@ -323,7 +360,7 @@ impl RoutesTab {
         let track = self.routes.get(self.selected).map(|r| r.track(&self.legs));
         if let Some(track) = &track {
             egui::Panel::bottom("profil").default_size(210.0).size_range(130.0..=400.0).resizable(true).show(ui, |ui| {
-                self.summary(ui, track);
+                self.summary(ui, track, export_dir);
                 self.profile(ui, track);
             });
         }
@@ -470,13 +507,13 @@ impl RoutesTab {
         });
     }
 
-    fn summary(&mut self, ui: &mut egui::Ui, track: &Track) {
+    fn summary(&mut self, ui: &mut egui::Ui, track: &Track, export_dir: &mut String) {
         ui.add_space(4.0);
         let elevations = track.elevations();
         let climb = elevations.as_ref().map(|e| route::climb(e));
         let Some(route) = self.routes.get_mut(self.selected) else { return };
         let failed = route.leg_keys().find(|k| self.failed.contains_key(k));
-        let mut export = false;
+        let (mut export, mut send) = (false, false);
         ui.horizontal_wrapped(|ui| {
             ui.label(RichText::new(format!("{:.1} km", track.length() / 1000.0)).strong().size(18.0));
             let text = match &climb {
@@ -503,12 +540,22 @@ impl RoutesTab {
             ui.separator();
             let busy = self.in_flight.is_some();
             let hint = if busy { "Calcul du tracé en cours" } else { "Le tracé n'est pas complet" };
-            let button = egui::Button::new(RichText::new("Exporter en .gpx").strong());
-            export = ui.add_enabled(track.complete && !busy, button).on_disabled_hover_text(hint).clicked();
+            let ready = track.complete && !busy;
+            let button = egui::Button::new(RichText::new("Envoyer sur la montre").strong());
+            send = ui
+                .add_enabled(ready, button)
+                .on_hover_text("Avec des repères aux bifurcations et aux sommets")
+                .on_disabled_hover_text(hint)
+                .clicked();
+            let button = egui::Button::new("Exporter en .gpx");
+            export = ui.add_enabled(ready, button).on_disabled_hover_text(hint).clicked();
             if busy {
                 ui.spinner();
             }
         });
+        if send {
+            self.send_to_watch(track, export_dir);
+        }
         if export {
             self.export(ui.ctx(), &self.routes[self.selected].name, track);
         }
@@ -882,7 +929,7 @@ mod tests {
                 ..Default::default()
             };
             let tab = &mut self.tab;
-            self.ctx.run_ui(input, |ui| tab.show(ui)).textures_delta.clear();
+            self.ctx.run_ui(input, |ui| tab.show(ui, &mut String::new())).textures_delta.clear();
         }
 
         fn button(&mut self, pos: Pos2, button: PointerButton, pressed: bool) {
@@ -987,6 +1034,24 @@ mod tests {
         r.frame(vec![egui::Event::PointerMoved(pos2(100.0, 500.0))]);
         r.frame(vec![]);
         assert_eq!(r.tab.cursor, None);
+    }
+
+    #[test]
+    fn sends_to_watch() {
+        let garmin = std::env::temp_dir().join(format!("parcours-montre-{}", std::process::id())).join("GARMIN");
+        std::fs::create_dir_all(&garmin).unwrap();
+        let points: Vec<Point> =
+            (0..=300).map(|i| Point { pos: Pos::new(7.0, 48.0 + i as f64 * 1e-4), ele: Some(500.0 + i as f32) }).collect();
+        let mut tab = RoutesTab::offline();
+        let route = Route::import("Forêt 1", &points, &mut tab.legs);
+        let track = route.track(&tab.legs);
+        tab.add(route);
+        let mut dir = garmin.join("NewFiles").display().to_string();
+        tab.send_to_watch(&track, &mut dir);
+        assert!(tab.status.starts_with("Envoyé"), "{}", tab.status);
+        let bytes = std::fs::read(garmin.join("NewFiles/Trace_For_t_1.fit")).unwrap();
+        assert!(fitparser::from_bytes(&bytes).is_ok());
+        std::fs::remove_dir_all(garmin.parent().unwrap()).unwrap();
     }
 
     #[test]

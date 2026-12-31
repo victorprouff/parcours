@@ -539,7 +539,7 @@ impl ParcoursApp {
         });
         match self.tab {
             Tab::Workouts => self.workouts_tab(ui),
-            Tab::Routes => self.routes.show(ui),
+            Tab::Routes => self.routes.show(ui, &mut self.lib.export_dir),
         }
     }
 

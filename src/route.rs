@@ -36,6 +36,12 @@ impl Pos {
         self.lat as f64 / 1e6
     }
 
+    /// Cap vers `other`, en degrés depuis le nord, dans le sens horaire. Valable à courte distance.
+    pub fn bearing(self, other: Pos) -> f64 {
+        let east = (other.lon() - self.lon()) * self.lat().to_radians().cos();
+        east.atan2(other.lat() - self.lat()).to_degrees()
+    }
+
     /// Distance en mètres (haversine).
     pub fn distance(self, other: Pos) -> f64 {
         let (a, b) = (self.lat().to_radians(), other.lat().to_radians());

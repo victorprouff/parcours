@@ -1,5 +1,6 @@
 //! Sauvegarde locale (JSON) des entraînements et des tracés, et détection de la montre.
 
+use crate::course::{Turn, Turns};
 use crate::model::Workout;
 use crate::route::{LegKey, Legs, Point, Route};
 use serde::{Deserialize, Serialize};
@@ -40,16 +41,24 @@ pub struct RoutesFile {
     pub routes: Vec<Route>,
     /// Tronçons calculés : les tracés restent lisibles hors ligne.
     legs: Vec<(LegKey, Vec<Point>)>,
+    /// Absents des fichiers de la première version de l'onglet : ils seront redemandés.
+    #[serde(default)]
+    turns: Vec<(LegKey, Vec<Turn>)>,
     /// Dernière vue de la carte : longitude, latitude, zoom.
     pub view: Option<(f64, f64, f64)>,
 }
 
 impl RoutesFile {
     /// Ne garde que les tronçons qui servent encore.
-    pub fn new(routes: &[Route], legs: &Legs, view: Option<(f64, f64, f64)>) -> Self {
+    pub fn new(routes: &[Route], legs: &Legs, turns: &Turns, view: Option<(f64, f64, f64)>) -> Self {
         let used: std::collections::HashSet<LegKey> = routes.iter().flat_map(Route::leg_keys).collect();
+        let turns = used.iter().filter_map(|k| Some((*k, turns.get(k)?.clone()))).collect();
         let legs = used.into_iter().filter_map(|k| Some((k, legs.get(&k)?.clone()))).collect();
-        Self { routes: routes.to_vec(), legs, view }
+        Self { routes: routes.to_vec(), legs, turns, view }
+    }
+
+    pub fn turns(&mut self) -> Turns {
+        std::mem::take(&mut self.turns).into_iter().collect()
     }
 
     pub fn legs(&mut self) -> Legs {
@@ -171,11 +180,17 @@ mod tests {
         let point = Point { pos: Pos::new(2.600001, 48.4), ele: Some(122.51) };
         let unused = LegKey { kind: LegKind::Straight, ..route.leg(1) };
         let legs = Legs::from([(route.leg(1), vec![point]), (unused, vec![point])]);
-        write_routes(&path, &RoutesFile::new(std::slice::from_ref(&route), &legs, Some((2.6, 48.4, 14.0)))).unwrap();
+        write_routes(&path, &RoutesFile::new(std::slice::from_ref(&route), &legs, &Turns::new(), Some((2.6, 48.4, 14.0)))).unwrap();
         let mut read = read_routes(&path);
         assert_eq!(read.routes, [route.clone()]);
         assert_eq!(read.view, Some((2.6, 48.4, 14.0)));
         assert_eq!(read.legs(), Legs::from([(route.leg(1), vec![point])]), "le tronçon inutile est oublié");
+
+        // Fichier d'avant les virages.
+        let text = std::fs::read_to_string(&path).unwrap().replace(r#""turns":[],"#, "");
+        assert!(!text.contains("turns"));
+        std::fs::write(&path, text).unwrap();
+        assert_eq!(read_routes(&path).routes.len(), 1);
 
         std::fs::write(&path, "abîmé").unwrap();
         assert!(read_routes(&path).routes.is_empty());
