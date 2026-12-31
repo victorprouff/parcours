@@ -11,9 +11,10 @@ use crate::model::{Sport, Workout};
 use crate::plan::{self, Layout, Paces, Section};
 use crate::route::{self, LegKey, LegKind, Legs, Point, Pos, Route, Track};
 use crate::storage::{self, Library, RoutesFile};
+use crate::watch::{self, WatchCourse};
 use eframe::egui::{self, Align2, Color32, DragPanButtons, DragValue, FontId, Pos2, Rect, RichText, Sense, Shape, Stroke, vec2};
 use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
@@ -68,6 +69,24 @@ enum Event {
     /// Avancement de la recherche de boucles, de 0 à 1.
     Progress(Arc<AtomicBool>, f32),
     Proposals(Arc<AtomicBool>, Result<Vec<Proposal>, String>),
+    /// Tracés de la montre, ou `None` si elle n'est pas branchée.
+    Watch(Option<WatchState>),
+}
+
+/// Contenu de la montre branchée.
+struct WatchState {
+    courses: Vec<WatchCourse>,
+    /// Tracés déposés mais pas encore importés par la montre.
+    pending: Vec<String>,
+}
+
+/// Début du nom des fichiers envoyés : une séance de même nom ne doit pas être écrasée.
+const SENT_PREFIX: &str = "Trace_";
+
+/// Tracé de la montre affiché sans être ajouté aux tracés.
+struct Preview {
+    path: PathBuf,
+    route: Route,
 }
 
 /// Façon de demander un dénivelé.
@@ -206,6 +225,14 @@ pub struct RoutesTab {
 
     /// Présent tant que la recherche de boucles est ouverte ; l'éditeur est alors en pause.
     generator: Option<GeneratorPanel>,
+    /// Présent tant qu'un tracé de la montre est affiché ; l'éditeur est alors en pause.
+    preview: Option<Preview>,
+    watch: Option<WatchState>,
+    /// Vrai s'il faut relire la montre.
+    watch_stale: bool,
+    watch_loading: bool,
+    /// Tracé de la montre à supprimer, en attente de confirmation : fichier et nom.
+    confirm_watch: Option<(PathBuf, String)>,
 
     query: String,
     searching: bool,
@@ -253,6 +280,11 @@ impl RoutesTab {
             tx,
             rx,
             generator: None,
+            preview: None,
+            watch: None,
+            watch_stale: true,
+            watch_loading: false,
+            confirm_watch: None,
             query: String::new(),
             searching: false,
             places: Vec::new(),
@@ -267,7 +299,7 @@ impl RoutesTab {
 
     #[cfg(test)]
     pub fn offline() -> Self {
-        Self { online: false, ..Self::new(RoutesFile::default()) }
+        Self { online: false, watch_stale: false, ..Self::new(RoutesFile::default()) }
     }
 
     #[cfg(test)]
@@ -415,6 +447,18 @@ impl RoutesTab {
                         Err(e) => g.message = format!("Recherche impossible : {e}"),
                     }
                 }
+                Event::Watch(state) => {
+                    self.watch_loading = false;
+                    // Tracé modifié dont l'original n'est plus sur la montre : rien à remplacer.
+                    if let Some(state) = &state {
+                        for r in &mut self.routes {
+                            if let Some(file) = r.watch_file.take_if(|f| !state.courses.iter().any(|c| c.path == *f)) {
+                                self.history.forget_watch_file(&file);
+                            }
+                        }
+                    }
+                    self.watch = state;
+                }
                 Event::Export(Ok(path)) => self.status = format!("Enregistré : {path}"),
                 Event::Export(Err(e)) => self.status = format!("Échec de l'export : {e}"),
             }
@@ -446,31 +490,109 @@ impl RoutesTab {
     /// Dépose le tracé ouvert dans `NewFiles`, que la montre importe une fois débranchée.
     /// Renvoie vrai si c'est fait.
     fn send_to_watch(&mut self, track: &Track, export_dir: &mut String) -> bool {
-        let Some(route) = self.routes.get(self.selected) else { return false };
-        // Le dossier réglé dans l'onglet Séances, sauf si ce n'est pas (ou plus) celui d'une montre.
-        let known = PathBuf::from(export_dir.trim());
-        let dir = if !export_dir.trim().is_empty() && known.parent().is_some_and(|p| p.is_dir()) {
-            known
-        } else if let Some(found) = storage::detect_watch() {
-            *export_dir = found.display().to_string();
-            found
-        } else {
+        let Some(route) = self.routes.get_mut(self.selected) else { return false };
+        let Some(dir) = watch_dir(export_dir) else {
             self.status = "Montre introuvable : branche-la en USB, puis réessaie.".into();
             return false;
         };
         let markers = course::markers(route, track, &self.turns);
         let bytes = course::encode(route, track, &markers, std::time::SystemTime::now());
-        // Préfixe : une séance de même nom ne doit pas être écrasée.
-        let name = format!("Trace_{}.fit", fit::safe_name(&route.name).unwrap_or("sans_nom".into()));
+        let name = format!("{SENT_PREFIX}{}.fit", fit::safe_name(&route.name).unwrap_or("sans_nom".into()));
         let result = storage::export(&dir, &name, &bytes);
         let sent = result.is_ok();
         self.status = match result {
             Ok(path) => {
-                format!("Envoyé avec {} repères : {}. Débranche la montre pour qu'elle l'importe.", markers.len(), path.display())
+                let mut message =
+                    format!("Envoyé avec {} repères : {}. Débranche la montre pour qu'elle l'importe.", markers.len(), path.display());
+                // Tracé venu de la montre : on retire l'ancienne version.
+                if let Some(old) = route.watch_file.take() {
+                    self.history.forget_watch_file(&old);
+                    match std::fs::remove_file(&old) {
+                        Ok(()) => message.push_str(" L'ancienne version a été retirée de la montre."),
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                        Err(e) => message.push_str(&format!(" Impossible de retirer l'ancienne version : {e}")),
+                    }
+                }
+                self.watch_stale = true;
+                message
             }
             Err(e) => format!("Échec de l'envoi : {e}"),
         };
         sent
+    }
+
+    /// Relit les tracés de la montre, dans un autre fil : par USB, cela prend un moment.
+    fn refresh_watch(&mut self, ctx: &egui::Context, export_dir: &mut String) {
+        self.watch_stale = false;
+        let Some(dir) = watch_dir(export_dir) else {
+            self.watch = None;
+            return;
+        };
+        self.watch_loading = true;
+        self.spawn(ctx, move || {
+            let courses = watch::courses_dir(&dir).map(|d| watch::list_courses(&d)).unwrap_or_default();
+            let pending = watch::pending(&dir).into_iter().filter(|n| n.starts_with(SENT_PREFIX)).collect();
+            Some(Event::Watch(Some(WatchState { courses, pending })))
+        });
+    }
+
+    fn watch_course(&self, path: &Path) -> Option<&WatchCourse> {
+        self.watch.as_ref()?.courses.iter().find(|c| c.path == path)
+    }
+
+    /// Transforme un tracé de la montre en tracé modifiable, lié à son fichier.
+    fn import_course(&mut self, path: &Path) -> Option<Route> {
+        let course = self.watch_course(path).filter(|c| c.points.len() > 1)?;
+        let (name, mut points) = (course.name.clone(), course.points.clone());
+        if points.iter().any(|p| p.ele.is_none()) {
+            points = route::densify(&points);
+        }
+        let route = Route::import(name, &points, &mut self.legs);
+        Some(Route { watch_file: Some(path.to_path_buf()), ..route })
+    }
+
+    /// Affiche un tracé de la montre, sans l'ajouter aux tracés.
+    fn show_course(&mut self, path: &Path) {
+        let Some(route) = self.import_course(path) else { return };
+        self.back_to_editor();
+        self.dragged.clear();
+        self.pressed = None;
+        self.preview = Some(Preview { path: path.to_path_buf(), route });
+        self.fit_view();
+    }
+
+    /// Ouvre un tracé de la montre dans l'éditeur ; l'envoyer remplacera l'original.
+    fn edit_course(&mut self, path: &Path) {
+        let linked = self.routes.iter().position(|r| r.watch_file.as_deref() == Some(path));
+        let i = match linked {
+            Some(i) => i,
+            None => {
+                let Some(route) = self.import_course(path) else { return };
+                self.legs_changed = true;
+                self.add(route);
+                self.selected
+            }
+        };
+        self.open(i);
+        self.status = format!("« {} » vient de la montre : l'envoyer remplacera sa version actuelle.", self.routes[i].name);
+    }
+
+    fn delete_course(&mut self, path: &Path, name: &str) {
+        self.status = match std::fs::remove_file(path) {
+            Ok(()) => {
+                self.history.forget_watch_file(path);
+                for r in &mut self.routes {
+                    r.watch_file.take_if(|f| f == path);
+                }
+                self.preview.take_if(|p| p.path == path);
+                if let Some(state) = &mut self.watch {
+                    state.courses.retain(|c| c.path != path);
+                }
+                format!("« {name} » a été supprimé de la montre.")
+            }
+            Err(e) => format!("Impossible de supprimer « {name} » : {e}"),
+        };
+        self.watch_stale = true;
     }
 
     /// Complète le message d'envoi du tracé avec celui de sa séance.
@@ -496,14 +618,14 @@ impl RoutesTab {
     }
 
     pub fn open(&mut self, i: usize) {
-        self.close_generator();
+        self.back_to_editor();
         self.selected = i;
         self.fit_view();
     }
 
     /// Ouvre la recherche de boucles, réglée pour cette séance.
     pub fn generate_for(&mut self, workout: &Workout) {
-        self.close_generator();
+        self.back_to_editor();
         self.open_generator();
         let needs = plan::needs(&plan::parts(workout, &self.paces));
         let Some(g) = &mut self.generator else { return };
@@ -528,15 +650,23 @@ impl RoutesTab {
         (!parts.is_empty()).then(|| Layout::new(parts, track, route.pace))
     }
 
-    /// Tracé montré sur la carte et le profil : la proposition choisie ou le tracé ouvert.
+    /// Vrai si la carte montre un tracé modifiable.
+    fn is_editing(&self) -> bool {
+        self.generator.is_none() && self.preview.is_none()
+    }
+
+    /// Tracé montré sur la carte et le profil : la proposition choisie, celui de la montre ou le
+    /// tracé ouvert.
     fn shown_route(&self) -> Option<&Route> {
-        match &self.generator {
-            Some(g) => g.proposals.get(g.chosen).map(|p| &p.route),
-            None => self.routes.get(self.selected),
+        match (&self.generator, &self.preview) {
+            (Some(g), _) => g.proposals.get(g.chosen).map(|p| &p.route),
+            (None, Some(p)) => Some(&p.route),
+            (None, None) => self.routes.get(self.selected),
         }
     }
 
     fn open_generator(&mut self) {
+        self.preview = None;
         let current = self.routes.get(self.selected);
         self.generator = Some(GeneratorPanel {
             start: current.and_then(|r| r.waypoints.first()).map(|w| w.pos),
@@ -559,7 +689,9 @@ impl RoutesTab {
         self.pressed = None;
     }
 
-    fn close_generator(&mut self) {
+    /// Ferme la recherche de boucles ou l'aperçu d'un tracé de la montre.
+    fn back_to_editor(&mut self) {
+        self.preview = None;
         if let Some(mut g) = self.generator.take() {
             g.stop();
         }
@@ -604,7 +736,7 @@ impl RoutesTab {
                 route.name = name;
             }
         }
-        self.close_generator();
+        self.back_to_editor();
         self.status = format!("« {} » ajouté à tes tracés.", route.name);
         self.add(route);
     }
@@ -629,6 +761,9 @@ impl RoutesTab {
     /// Renvoie l'identifiant de la séance à envoyer aussi sur la montre, si le tracé vient de l'être.
     pub fn show(&mut self, ui: &mut egui::Ui, lib: &mut Library) -> Option<u64> {
         self.receive();
+        if self.watch_stale && !self.watch_loading {
+            self.refresh_watch(&ui.ctx().clone(), &mut lib.export_dir);
+        }
         let mut send = None;
         egui::Panel::left("traces").default_size(220.0).show(ui, |ui| self.list_panel(ui));
         let key = (self.selected, self.routes.len());
@@ -640,7 +775,12 @@ impl RoutesTab {
         }
         if let Some(route) = self.routes.get_mut(self.selected) {
             let searching = ui.ctx().text_edit_focused() && ui.memory(|m| m.focused()) == Some(search_id());
-            undo_redo(ui.ctx(), &mut self.history, route, self.confirm_delete.is_some() || searching || self.generator.is_some());
+            let blocked = self.confirm_delete.is_some()
+                || self.confirm_watch.is_some()
+                || searching
+                || self.generator.is_some()
+                || self.preview.is_some();
+            undo_redo(ui.ctx(), &mut self.history, route, blocked);
         }
         self.compute_next(&ui.ctx().clone());
 
@@ -655,15 +795,22 @@ impl RoutesTab {
             });
         } else if let Some(track) = &track {
             egui::Panel::bottom("profil").default_size(210.0).size_range(130.0..=400.0).resizable(true).show(ui, |ui| {
-                send = self.summary(ui, track, layout.as_ref(), &mut lib.export_dir);
+                if self.preview.is_some() {
+                    self.preview_bar(ui, track);
+                } else {
+                    send = self.summary(ui, track, layout.as_ref(), &mut lib.export_dir);
+                }
                 self.profile(ui, track, layout.as_ref());
             });
         }
+        // À droite comme dans l'onglet Séances, mais au-dessus du profil, qui garde sa largeur.
+        egui::Panel::right("traces_montre").default_size(240.0).show(ui, |ui| self.watch_panel(ui));
         egui::CentralPanel::default().show(ui, |ui| {
             self.toolbar(ui, &lib.workouts);
             self.map(ui, track.as_ref(), layout.as_ref());
         });
         self.delete_dialog(&ui.ctx().clone());
+        self.watch_delete_dialog(&ui.ctx().clone());
         send
     }
 
@@ -671,43 +818,155 @@ impl RoutesTab {
         ui.heading("Tracés");
         ui.horizontal(|ui| {
             if ui.button("+ Tracé").on_hover_text("Nouveau tracé vide").clicked() {
-                self.close_generator();
+                self.back_to_editor();
                 self.add(Route::new("Nouveau tracé"));
             }
             if ui.button("Importer un GPX").clicked() {
-                self.close_generator();
+                self.back_to_editor();
                 self.import(ui.ctx());
             }
         });
         ui.horizontal(|ui| {
             let help = "Propose des boucles selon une distance ou une durée, et un dénivelé";
             if ui.selectable_label(self.generator.is_some(), "Générer une boucle").on_hover_text(help).clicked() {
-                if self.generator.is_some() { self.close_generator() } else { self.open_generator() }
+                if self.generator.is_some() { self.back_to_editor() } else { self.open_generator() }
             }
             if ui.add_enabled(self.selected < self.routes.len(), egui::Button::new("Dupliquer")).clicked() {
                 let mut copy = self.routes[self.selected].clone();
                 copy.name.push_str(" (copie)");
-                self.close_generator();
+                copy.watch_file = None;
+                self.back_to_editor();
                 self.add(copy);
             }
         });
         ui.separator();
         let mut open = None;
         egui::ScrollArea::vertical().show(ui, |ui| {
+            let editing = self.is_editing();
             for (i, r) in self.routes.iter().enumerate() {
                 ui.horizontal(|ui| {
                     if ui.small_button("🗑").on_hover_text("Supprimer").clicked() {
                         self.confirm_delete = Some(i);
                     }
                     let name = if r.name.is_empty() { "(sans nom)" } else { &r.name };
-                    if ui.selectable_label(i == self.selected && self.generator.is_none(), name).clicked() {
+                    if ui.selectable_label(i == self.selected && editing, name).clicked() {
                         open = Some(i);
+                    }
+                    if r.watch_file.is_some() {
+                        ui.label("⌚").on_hover_text("Remplacera sa version sur la montre à l'envoi");
                     }
                 });
             }
         });
         if let Some(i) = open {
             self.open(i);
+        }
+    }
+
+    fn watch_panel(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal(|ui| {
+            ui.heading("Sur la montre");
+            if self.watch_loading {
+                ui.spinner();
+            } else if ui.small_button("🔄").on_hover_text("Relire la montre").clicked() {
+                self.watch_stale = true;
+            }
+        });
+        ui.separator();
+        let Some(state) = &self.watch else {
+            if !self.watch_loading {
+                ui.label(RichText::new("Montre non détectée : branche-la en USB, puis clique sur 🔄.").weak());
+            }
+            return;
+        };
+        let (mut show, mut edit) = (None, None);
+        egui::ScrollArea::vertical().id_salt("traces_montre").auto_shrink(false).show(ui, |ui| {
+            if !state.pending.is_empty() {
+                ui.label(RichText::new("En attente d'import (débranche la montre) :").color(ui.visuals().warn_fg_color));
+                for file in &state.pending {
+                    let name = file.trim_start_matches(SENT_PREFIX).trim_end_matches(".fit");
+                    ui.label(RichText::new(format!("• {name}")).small());
+                }
+            }
+            if state.courses.is_empty() {
+                ui.label("Aucun tracé sur la montre.");
+            }
+            for course in &state.courses {
+                ui.horizontal(|ui| {
+                    if ui.small_button("🗑").on_hover_text("Supprimer de la montre").clicked() {
+                        self.confirm_watch = Some((course.path.clone(), course.name.clone()));
+                    }
+                    let readable = course.problem.is_none();
+                    let problem = course.problem.as_deref().unwrap_or_default();
+                    let button = ui.add_enabled(readable, egui::Button::new("✏").small());
+                    if button.on_hover_text("Modifier").on_disabled_hover_text(problem).clicked() {
+                        edit = Some(course.path.clone());
+                    }
+                    let shown = self.preview.as_ref().is_some_and(|p| p.path == course.path);
+                    let up = course.climb.map_or(String::new(), |up| format!(" · D+ {up:.0} m"));
+                    let details = format!("{}\n{:.1} km{up}", course.name, course.length / 1000.0);
+                    let label = ui.add_enabled(readable, egui::Button::selectable(shown, &course.name).truncate());
+                    if label.on_hover_text(details).on_disabled_hover_text(problem).clicked() {
+                        show = Some(course.path.clone());
+                    }
+                });
+            }
+        });
+        if let Some(path) = show {
+            self.show_course(&path);
+        }
+        if let Some(path) = edit {
+            self.edit_course(&path);
+        }
+    }
+
+    /// Résumé et actions d'un tracé de la montre.
+    fn preview_bar(&mut self, ui: &mut egui::Ui, track: &Track) {
+        let Some(preview) = &self.preview else { return };
+        let (path, name) = (preview.path.clone(), preview.route.name.clone());
+        ui.add_space(4.0);
+        let (mut edit, mut close) = (false, false);
+        ui.horizontal_wrapped(|ui| {
+            ui.label(RichText::new(format!("⌚ {name}")).strong().size(18.0));
+            let up = track.elevations().map_or(String::new(), |e| format!("   D+ {:.0} m", route::climb(&e).up));
+            ui.label(RichText::new(format!("{:.1} km{up}", track.length() / 1000.0)).size(18.0));
+            ui.separator();
+            edit = ui
+                .button(RichText::new("Modifier").strong())
+                .on_hover_text("L'ajoute à tes tracés ; l'envoyer remplacera la version de la montre")
+                .clicked();
+            if ui.button("Exporter en .gpx").clicked() {
+                self.export(ui.ctx(), &name, track);
+            }
+            if ui.button("Supprimer de la montre").clicked() {
+                self.confirm_watch = Some((path.clone(), name.clone()));
+            }
+            close = ui.button("Fermer").clicked();
+        });
+        if edit {
+            self.edit_course(&path);
+        } else if close {
+            self.back_to_editor();
+        }
+    }
+
+    fn watch_delete_dialog(&mut self, ctx: &egui::Context) {
+        let Some((path, name)) = self.confirm_watch.clone() else { return };
+        let (mut confirmed, mut cancelled) = (false, false);
+        let modal = egui::Modal::new(egui::Id::unique("confirmer_suppression_montre")).show(ctx, |ui| {
+            ui.heading("Supprimer de la montre ?");
+            ui.label(format!("« {name} » sera effacé définitivement de la montre."));
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                confirmed = ui.button(RichText::new("Supprimer").color(Color32::from_rgb(220, 70, 60))).clicked();
+                cancelled = ui.button("Annuler").clicked();
+            });
+        });
+        if confirmed {
+            self.confirm_watch = None;
+            self.delete_course(&path, &name);
+        } else if cancelled || modal.should_close() {
+            self.confirm_watch = None;
         }
     }
 
@@ -798,6 +1057,9 @@ impl RoutesTab {
             self.generator_bar(ui, workouts);
             return;
         }
+        if self.preview.is_some() {
+            return;
+        }
         let Some(route) = self.routes.get_mut(self.selected) else { return };
         ui.horizontal_wrapped(|ui| {
             ui.label("Nom :");
@@ -886,7 +1148,7 @@ impl RoutesTab {
             self.generate(&ui.ctx().clone());
         }
         if close {
-            self.close_generator();
+            self.back_to_editor();
         }
     }
 
@@ -1068,6 +1330,7 @@ impl RoutesTab {
         };
         let hint = match self.routes.get(self.selected) {
             _ if self.generator.is_some() => "Clique sur la carte pour choisir le départ.",
+            _ if self.preview.is_some() => "Tracé de la montre : clique sur « Modifier » pour l'ajuster.",
             None => "Crée un tracé avec « + Tracé » ou importe un GPX.",
             Some(r) if r.waypoints.is_empty() => "Clique sur la carte pour placer le départ.",
             Some(r) if r.waypoints.len() == 1 => "Clique plus loin : le tracé suivra les chemins.",
@@ -1098,6 +1361,9 @@ impl RoutesTab {
                 g.proposals.clear();
                 g.message.clear();
             }
+            return;
+        }
+        if self.preview.is_some() {
             return;
         }
         let Some(route) = self.routes.get_mut(self.selected) else { return };
@@ -1149,7 +1415,7 @@ impl RoutesTab {
     }
 
     fn target_at(&self, projector: &Projector, track: Option<&Track>, mouse: Pos2) -> Option<Target> {
-        if self.generator.is_some() {
+        if !self.is_editing() {
             return None;
         }
         let route = self.routes.get(self.selected)?;
@@ -1220,7 +1486,7 @@ impl RoutesTab {
             let center = screen(projector, self.shown_pos(route, i));
             if i == 0 {
                 draw_start(painter, center);
-            } else if self.generator.is_none() {
+            } else if self.is_editing() {
                 painter.circle(center, 5.5, Color32::WHITE, Stroke::new(2.5, TRACK));
             }
         }
@@ -1392,6 +1658,18 @@ fn paces_menu(ui: &mut egui::Ui, paces: &mut Paces) {
         }
     });
     response.on_hover_text(help);
+}
+
+/// Dossier `NewFiles` de la montre : celui réglé dans l'onglet Séances, sauf si ce n'est pas (ou
+/// plus) celui d'une montre branchée.
+fn watch_dir(export_dir: &mut String) -> Option<PathBuf> {
+    let known = PathBuf::from(export_dir.trim());
+    if !export_dir.trim().is_empty() && known.parent().is_some_and(|p| p.is_dir()) {
+        return Some(known);
+    }
+    let found = storage::detect_watch()?;
+    *export_dir = found.display().to_string();
+    Some(found)
 }
 
 fn draw_start(painter: &egui::Painter, center: Pos2) {
@@ -1623,6 +1901,69 @@ mod tests {
         assert!(r.tab.routes[1].is_loop() && r.tab.routes[1].track(&r.tab.legs).complete);
     }
 
+    /// Voir, modifier puis remplacer, et supprimer un tracé de la montre.
+    #[test]
+    fn courses_on_the_watch() {
+        let base = std::env::temp_dir().join(format!("parcours-courses-{}", std::process::id()));
+        let courses = base.join("GARMIN/Courses");
+        std::fs::create_dir_all(&courses).unwrap();
+        let mut r = Robot::new();
+        r.lib.export_dir = base.join("GARMIN/NewFiles").display().to_string();
+        let points: Vec<Point> =
+            (0..=300).map(|i| Point { pos: Pos::new(7.0, 48.0 + i as f64 * 1e-4), ele: Some(500.0 + i as f32) }).collect();
+        let mut legs = Legs::new();
+        for name in ["Lac", "Crête"] {
+            let route = Route::import(name, &points, &mut legs);
+            let bytes = course::encode(&route, &route.track(&legs), &[], std::time::SystemTime::now());
+            std::fs::write(courses.join(format!("{name}.fit")), bytes).unwrap();
+        }
+        std::fs::write(courses.join("abime.fit"), b"rien").unwrap();
+        let reload = |r: &mut Robot| {
+            r.tab.watch_stale = true;
+            r.frame(vec![]);
+            for _ in 0..200 {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+                r.frame(vec![]);
+                if !r.tab.watch_loading && !r.tab.watch_stale {
+                    break;
+                }
+            }
+            r.tab.watch.as_ref().unwrap().courses.iter().map(|c| c.name.clone()).collect::<Vec<_>>()
+        };
+        assert_eq!(reload(&mut r), ["abime", "Crête", "Lac"]);
+        let lake = &r.tab.watch.as_ref().unwrap().courses[2];
+        assert!((lake.length - 3336.0).abs() < 10.0 && (lake.climb.unwrap() - 300.0).abs() < 10.0);
+        assert!(r.tab.watch.as_ref().unwrap().courses[0].problem.is_some());
+
+        // Aperçu : un clic sur la carte n'y change rien, et rien n'est ajouté.
+        let (lake, ridge) = (courses.join("Lac.fit"), courses.join("Crête.fit"));
+        r.tab.show_course(&lake);
+        r.click(A, PointerButton::Primary);
+        assert!(r.tab.routes.len() == 1 && r.route().waypoints.is_empty());
+
+        // Modifié deux fois : un seul tracé, lié au fichier.
+        r.tab.edit_course(&lake);
+        r.tab.edit_course(&lake);
+        assert!(r.tab.is_editing());
+        assert_eq!((r.tab.routes.len(), r.tab.selected), (2, 1));
+        r.frame(vec![]);
+        let track = r.tab.routes[1].track(&r.tab.legs);
+        let mut dir = r.lib.export_dir.clone();
+        assert!(r.tab.send_to_watch(&track, &mut dir));
+        assert!(!lake.exists() && ridge.exists(), "seul l'original est remplacé");
+        assert!(r.tab.routes[1].watch_file.is_none());
+        assert_eq!(reload(&mut r), ["abime", "Crête"]);
+        assert_eq!(r.tab.watch.as_ref().unwrap().pending, ["Trace_Lac.fit"]);
+
+        // Supprimé : l'aperçu se ferme, le tracé déjà ouvert n'est plus lié.
+        r.tab.edit_course(&ridge);
+        r.tab.show_course(&ridge);
+        r.tab.delete_course(&ridge, "Crête");
+        assert!(!ridge.exists() && r.tab.is_editing());
+        assert!(r.tab.routes.iter().all(|route| route.watch_file.is_none()));
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
     #[test]
     fn climb_choices() {
         let mut r = Robot::new();
@@ -1656,7 +1997,7 @@ mod tests {
         let points: Vec<Point> =
             (0..=900).map(|i| Point { pos: Pos::new(7.0, 48.0 + i as f64 * 1e-4), ele: Some(500.0 + (i % 100) as f32) }).collect();
         let route = Route::import("i", &points, &mut r.tab.legs);
-        r.tab.close_generator();
+        r.tab.back_to_editor();
         r.tab.add(Route { workout: Some(workout.id), ..route });
         r.tab.fit_view();
         (0..3).for_each(|_| r.frame(vec![]));

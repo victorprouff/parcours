@@ -45,6 +45,8 @@ dessiner des tracés sur une carte, avec leur dénivelé, et de les exporter en 
 - Profil d'altitude lié à la carte : distance, altitude et pente sous la souris.
 - Distance, D+, D− et durée estimée (100 m de montée comptent comme 1 km de plat).
 - Envoi sur la montre par USB, avec des repères aux bifurcations et aux sommets.
+- Panneau « Sur la montre » : voir les tracés présents sur la montre, les modifier (l'envoi
+  remplace l'ancienne version) et les supprimer.
 - Import et export `.gpx`, annuler / rétablir.
 - Sauvegarde automatique (`<données utilisateur>/parcours/traces.json`).
 

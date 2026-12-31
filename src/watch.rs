@@ -1,7 +1,8 @@
-//! Lecture des entraînements présents sur la montre (`GARMIN/Workouts`).
+//! Lecture des entraînements (`GARMIN/Workouts`) et des tracés (`GARMIN/Courses`) de la montre.
 
 use crate::exercise::Exercise;
 use crate::fit::{SPORT_RUNNING, SPORT_TRAINING, SUB_SPORT_STRENGTH};
+use crate::route::{Legs, Point, Pos, Route, climb};
 use crate::model::{Duration, Intensity, Node, Repeat, Sport, Step, Target, Workout};
 use fitparser::de::{DecodeOption, from_bytes_with_options};
 use fitparser::profile::MesgNum;
@@ -74,6 +75,71 @@ pub fn list(dir: &Path) -> Vec<WatchWorkout> {
         .collect();
     list.sort_by_key(|w| w.name.to_lowercase());
     list
+}
+
+/// Un tracé trouvé sur la montre.
+pub struct WatchCourse {
+    pub path: PathBuf,
+    pub name: String,
+    pub points: Vec<Point>,
+    /// En mètres.
+    pub length: f64,
+    /// Dénivelé positif, si les altitudes sont connues.
+    pub climb: Option<f64>,
+    /// Pourquoi le tracé est illisible, le cas échéant.
+    pub problem: Option<String>,
+}
+
+/// Dossier des tracés, à côté de `NewFiles`.
+pub fn courses_dir(export_dir: &Path) -> Option<PathBuf> {
+    let dir = export_dir.parent()?.join("Courses");
+    dir.is_dir().then_some(dir)
+}
+
+pub fn list_courses(dir: &Path) -> Vec<WatchCourse> {
+    let files = std::fs::read_dir(dir).into_iter().flatten().flatten().map(|e| e.path()).filter(|p| is_fit(p));
+    let mut list: Vec<WatchCourse> = files
+        .map(|path| {
+            let fallback = path.file_stem().unwrap_or_default().to_string_lossy().into_owned();
+            match std::fs::read(&path).map_err(|e| e.to_string()).and_then(|b| decode_course(&b)) {
+                Ok((name, points)) => {
+                    let mut legs = Legs::new();
+                    let track = Route::import("", &points, &mut legs).track(&legs);
+                    WatchCourse {
+                        path,
+                        name: if name.is_empty() { fallback } else { name },
+                        length: track.length(),
+                        climb: track.elevations().map(|e| climb(&e).up),
+                        points,
+                        problem: None,
+                    }
+                }
+                Err(e) => WatchCourse { path, name: fallback, points: vec![], length: 0.0, climb: None, problem: Some(e) },
+            }
+        })
+        .collect();
+    list.sort_by_key(|c| c.name.to_lowercase());
+    list
+}
+
+/// Nom et points d'un fichier FIT « course ».
+pub fn decode_course(bytes: &[u8]) -> Result<(String, Vec<Point>), String> {
+    let options = [DecodeOption::ReturnNumericEnumValues].into();
+    let records = from_bytes_with_options(bytes, &options).map_err(|e| format!("Fichier illisible : {e}"))?;
+    let name = records.iter().find(|r| r.kind() == MesgNum::Course).map(|r| text(r, 5)).unwrap_or_default();
+    let degrees = |v: f64| v * 180.0 / 2f64.powi(31);
+    let mut points: Vec<Point> = records
+        .iter()
+        .filter(|r| r.kind() == MesgNum::Record)
+        .filter_map(|r| {
+            let pos = Pos::new(degrees(field(r, 1)?), degrees(field(r, 0)?));
+            // Altitude « améliorée » de préférence.
+            let ele = field(r, 78).or_else(|| field(r, 2)).map(|e| e as f32);
+            Some(Point { pos, ele })
+        })
+        .collect();
+    points.dedup_by_key(|p| p.pos);
+    if points.len() < 2 { Err("Ce fichier ne contient pas de tracé.".into()) } else { Ok((name, points)) }
 }
 
 pub struct Decoded {

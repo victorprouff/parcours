@@ -109,11 +109,14 @@ pub struct Route {
     /// Séance à courir sur ce tracé (`Workout::id`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub workout: Option<u64>,
+    /// Fichier de la montre dont provient ce tracé : il sera remplacé à l'envoi.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub watch_file: Option<std::path::PathBuf>,
 }
 
 impl Route {
     pub fn new(name: impl Into<String>) -> Self {
-        Self { name: name.into(), waypoints: Vec::new(), pace: 390, workout: None }
+        Self { name: name.into(), waypoints: Vec::new(), pace: 390, workout: None, watch_file: None }
     }
 
     /// Crée un tracé à partir des points d'un fichier, découpés en tronçons d'environ 1 km :
