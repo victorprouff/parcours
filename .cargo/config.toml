@@ -1,0 +1,4 @@
+# Windows : inclut la bibliothèque C de Microsoft dans l'exécutable, pour qu'il se lance
+# sans installer « Visual C++ Redistributable ».
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]
