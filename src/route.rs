@@ -16,6 +16,9 @@ const THRESHOLD: f64 = 5.0;
 /// Longueur visée des tronçons d'un tracé importé, en mètres.
 const IMPORT_LEG: f64 = 1000.0;
 
+/// Longueur d'un degré de latitude.
+const METERS_PER_DEGREE: f64 = 111_195.0;
+
 /// Position en millionièmes de degré (environ 10 cm), donc comparable exactement.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Serialize, Deserialize)]
 pub struct Pos {
@@ -34,6 +37,18 @@ impl Pos {
 
     pub fn lat(self) -> f64 {
         self.lat as f64 / 1e6
+    }
+
+    /// Position à `east` et `north` mètres d'ici. Valable à l'échelle d'une sortie.
+    pub fn offset(self, east: f64, north: f64) -> Pos {
+        let lat = self.lat() + north / METERS_PER_DEGREE;
+        Pos::new(self.lon() + east / (METERS_PER_DEGREE * self.lat().to_radians().cos()), lat)
+    }
+
+    /// Inverse de `offset` : mètres vers l'est et vers le nord jusqu'à `other`.
+    pub fn offset_to(self, other: Pos) -> (f64, f64) {
+        let east = (other.lon() - self.lon()) * METERS_PER_DEGREE * self.lat().to_radians().cos();
+        (east, (other.lat() - self.lat()) * METERS_PER_DEGREE)
     }
 
     /// Cap vers `other`, en degrés depuis le nord, dans le sens horaire. Valable à courte distance.

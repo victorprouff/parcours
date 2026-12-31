@@ -3,7 +3,8 @@
 use crate::app::undo_redo;
 use crate::course::{self, Turn, Turns};
 use crate::fit;
-use crate::geo::{self, Job, Place};
+use crate::generator::{self, Goal, Proposal, Size};
+use crate::geo::{self, Job, NetworkCache, Place};
 use crate::gpx;
 use crate::history::History;
 use crate::route::{self, LegKey, LegKind, Legs, Point, Pos, Route, Track};
@@ -11,6 +12,8 @@ use crate::storage::{self, RoutesFile};
 use eframe::egui::{self, Align2, Color32, DragPanButtons, DragValue, FontId, Pos2, Rect, RichText, Sense, Shape, Stroke, vec2};
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use walkers::{HttpOptions, HttpTiles, Map, MapMemory, MercatorProjection, Projector, TileId, lon_lat, sources};
 
@@ -51,6 +54,57 @@ enum Event {
     /// Nom du fichier et contenu.
     Import(String, Result<String, String>),
     Export(Result<String, String>),
+    /// Avancement de la recherche de boucles, de 0 à 1.
+    Progress(Arc<AtomicBool>, f32),
+    Proposals(Arc<AtomicBool>, Result<Vec<Proposal>, String>),
+}
+
+/// Réglages et résultats de la recherche de boucles.
+struct GeneratorPanel {
+    start: Option<Pos>,
+    by_time: bool,
+    km: f64,
+    minutes: u32,
+    climb: f64,
+    pace: u32,
+    /// Recherche en cours : le mettre à vrai l'arrête. Sert aussi à reconnaître ses réponses.
+    running: Option<Arc<AtomicBool>>,
+    progress: f32,
+    proposals: Vec<Proposal>,
+    chosen: usize,
+    message: String,
+    network: NetworkCache,
+}
+
+impl GeneratorPanel {
+    fn goal(&self, start: Pos) -> Goal {
+        let size = if self.by_time { Size::Seconds(self.minutes as f64 * 60.0) } else { Size::Meters(self.km * 1000.0) };
+        Goal { start, size, climb: self.climb, pace: self.pace }
+    }
+
+    /// Ce qui manque aux propositions par rapport à la demande, s'il y a lieu.
+    fn shortfall(&self) -> Option<String> {
+        let goal = self.goal(self.start?);
+        let best = self.proposals.first()?;
+        if (best.ratio - 1.0).abs() > generator::SIZE_TOLERANCE {
+            let what = if self.by_time { "durée" } else { "distance" };
+            return Some(format!("⚠ Aucune boucle de la bonne {what} depuis ce départ : voici la moins éloignée. Essaie un autre départ."));
+        }
+        let up = self.proposals.iter().map(|p| p.climb).fold(0.0, f64::max);
+        (up < goal.climb * 0.85).then(|| {
+            format!("⚠ Pas assez de relief à portée de ce départ : {up:.0} m de D+ au mieux au lieu de {:.0}. Essaie un départ plus vallonné.", goal.climb)
+        })
+    }
+
+    fn stop(&mut self) {
+        if let Some(stop) = self.running.take() {
+            stop.store(true, Ordering::Relaxed);
+        }
+    }
+
+    fn is_running(&self, id: &Arc<AtomicBool>) -> bool {
+        self.running.as_ref().is_some_and(|r| Arc::ptr_eq(r, id))
+    }
 }
 
 /// Ce qui se trouve sous la souris.
@@ -94,6 +148,9 @@ pub struct RoutesTab {
     tx: Sender<Event>,
     rx: Receiver<Event>,
 
+    /// Présent tant que la recherche de boucles est ouverte ; l'éditeur est alors en pause.
+    generator: Option<GeneratorPanel>,
+
     query: String,
     searching: bool,
     places: Vec<Place>,
@@ -135,6 +192,7 @@ impl RoutesTab {
             online: true,
             tx,
             rx,
+            generator: None,
             query: String::new(),
             searching: false,
             places: Vec::new(),
@@ -262,6 +320,28 @@ impl RoutesTab {
                     }
                     Err(e) => self.status = format!("Import impossible : {e}"),
                 },
+                Event::Progress(id, progress) => {
+                    if let Some(g) = self.generator.as_mut().filter(|g| g.is_running(&id)) {
+                        g.progress = progress;
+                    }
+                }
+                Event::Proposals(id, result) => {
+                    let Some(g) = self.generator.as_mut().filter(|g| g.is_running(&id)) else { continue };
+                    g.running = None;
+                    match result {
+                        Ok(list) => {
+                            // Les tronçons sont rangés avec les autres ; ceux qui ne servent pas
+                            // sont oubliés à la sauvegarde.
+                            for p in &list {
+                                self.legs.extend(p.legs.iter().map(|(k, v)| (*k, v.clone())));
+                                self.turns.extend(p.turns.iter().map(|(k, v)| (*k, v.clone())));
+                            }
+                            (g.proposals, g.chosen) = (list, 0);
+                            self.fit_view();
+                        }
+                        Err(e) => g.message = format!("Recherche impossible : {e}"),
+                    }
+                }
                 Event::Export(Ok(path)) => self.status = format!("Enregistré : {path}"),
                 Event::Export(Err(e)) => self.status = format!("Échec de l'export : {e}"),
             }
@@ -324,9 +404,80 @@ impl RoutesTab {
         self.selected = self.routes.len() - 1;
     }
 
-    /// Cadre la carte sur le tracé ouvert.
+    /// Tracé montré sur la carte et le profil : la proposition choisie ou le tracé ouvert.
+    fn shown_route(&self) -> Option<&Route> {
+        match &self.generator {
+            Some(g) => g.proposals.get(g.chosen).map(|p| &p.route),
+            None => self.routes.get(self.selected),
+        }
+    }
+
+    fn open_generator(&mut self) {
+        let current = self.routes.get(self.selected);
+        self.generator = Some(GeneratorPanel {
+            start: current.and_then(|r| r.waypoints.first()).map(|w| w.pos),
+            by_time: false,
+            km: 12.0,
+            minutes: 90,
+            climb: 300.0,
+            pace: current.map_or(Route::new("").pace, |r| r.pace),
+            running: None,
+            progress: 0.0,
+            proposals: Vec::new(),
+            chosen: 0,
+            message: String::new(),
+            network: NetworkCache::default(),
+        });
+        self.dragged.clear();
+        self.pressed = None;
+    }
+
+    fn close_generator(&mut self) {
+        if let Some(mut g) = self.generator.take() {
+            g.stop();
+        }
+    }
+
+    fn generate(&mut self, ctx: &egui::Context) {
+        let Some(g) = &mut self.generator else { return };
+        let Some(start) = g.start else { return };
+        let goal = g.goal(start);
+        g.message.clear();
+        if goal.meters() < 1500.0 {
+            g.message = "Trop de dénivelé pour cette durée : allonge-la ou vise moins haut.".into();
+            return;
+        }
+        g.proposals.clear();
+        g.progress = 0.0;
+        let network = g.network.clone();
+        let id = Arc::new(AtomicBool::new(false));
+        g.running = Some(id.clone());
+        if !self.online {
+            return;
+        }
+        let (tx, progress_ctx) = (self.tx.clone(), ctx.clone());
+        self.spawn(ctx, move || {
+            let progress = |p| {
+                let _ = tx.send(Event::Progress(id.clone(), p));
+                progress_ctx.request_repaint();
+                !id.load(Ordering::Relaxed)
+            };
+            let result = geo::find_loops(&goal, &network, progress);
+            Some(Event::Proposals(id.clone(), result))
+        });
+    }
+
+    /// Ajoute la proposition choisie aux tracés, pour l'ajuster et l'exporter.
+    fn keep_proposal(&mut self) {
+        let Some(route) = self.shown_route().cloned() else { return };
+        self.close_generator();
+        self.status = format!("« {} » ajouté à tes tracés.", route.name);
+        self.add(route);
+    }
+
+    /// Cadre la carte sur le tracé affiché.
     fn fit_view(&mut self) {
-        let Some(route) = self.routes.get(self.selected) else { return };
+        let Some(route) = self.shown_route() else { return };
         let track = route.track(&self.legs);
         let Some(first) = track.points.first().map(|p| p.pos).or(route.waypoints.first().map(|w| w.pos)) else { return };
         let bounds = |f: fn(Pos) -> f64| {
@@ -353,12 +504,19 @@ impl RoutesTab {
         }
         if let Some(route) = self.routes.get_mut(self.selected) {
             let searching = ui.ctx().text_edit_focused() && ui.memory(|m| m.focused()) == Some(search_id());
-            undo_redo(ui.ctx(), &mut self.history, route, self.confirm_delete.is_some() || searching);
+            undo_redo(ui.ctx(), &mut self.history, route, self.confirm_delete.is_some() || searching || self.generator.is_some());
         }
         self.compute_next(&ui.ctx().clone());
 
-        let track = self.routes.get(self.selected).map(|r| r.track(&self.legs));
-        if let Some(track) = &track {
+        let track = self.shown_route().map(|r| r.track(&self.legs));
+        if self.generator.is_some() {
+            egui::Panel::bottom("propositions").default_size(230.0).size_range(210.0..=400.0).resizable(true).show(ui, |ui| {
+                self.proposals_bar(ui);
+                if let Some(track) = &track {
+                    self.profile(ui, track);
+                }
+            });
+        } else if let Some(track) = &track {
             egui::Panel::bottom("profil").default_size(210.0).size_range(130.0..=400.0).resizable(true).show(ui, |ui| {
                 self.summary(ui, track, export_dir);
                 self.profile(ui, track);
@@ -375,17 +533,26 @@ impl RoutesTab {
         ui.heading("Tracés");
         ui.horizontal(|ui| {
             if ui.button("+ Tracé").on_hover_text("Nouveau tracé vide").clicked() {
+                self.close_generator();
                 self.add(Route::new("Nouveau tracé"));
             }
             if ui.button("Importer un GPX").clicked() {
+                self.close_generator();
                 self.import(ui.ctx());
             }
         });
-        if ui.add_enabled(self.selected < self.routes.len(), egui::Button::new("Dupliquer")).clicked() {
-            let mut copy = self.routes[self.selected].clone();
-            copy.name.push_str(" (copie)");
-            self.add(copy);
-        }
+        ui.horizontal(|ui| {
+            let help = "Propose des boucles selon une distance ou une durée, et un dénivelé";
+            if ui.selectable_label(self.generator.is_some(), "Générer une boucle").on_hover_text(help).clicked() {
+                if self.generator.is_some() { self.close_generator() } else { self.open_generator() }
+            }
+            if ui.add_enabled(self.selected < self.routes.len(), egui::Button::new("Dupliquer")).clicked() {
+                let mut copy = self.routes[self.selected].clone();
+                copy.name.push_str(" (copie)");
+                self.close_generator();
+                self.add(copy);
+            }
+        });
         ui.separator();
         let mut open = None;
         egui::ScrollArea::vertical().show(ui, |ui| {
@@ -395,13 +562,14 @@ impl RoutesTab {
                         self.confirm_delete = Some(i);
                     }
                     let name = if r.name.is_empty() { "(sans nom)" } else { &r.name };
-                    if ui.selectable_label(i == self.selected, name).clicked() {
+                    if ui.selectable_label(i == self.selected && self.generator.is_none(), name).clicked() {
                         open = Some(i);
                     }
                 });
             }
         });
         if let Some(i) = open {
+            self.close_generator();
             self.selected = i;
             self.fit_view();
         }
@@ -490,6 +658,10 @@ impl RoutesTab {
             self.places.clear();
         }
 
+        if self.generator.is_some() {
+            self.generator_bar(ui);
+            return;
+        }
         let Some(route) = self.routes.get_mut(self.selected) else { return };
         ui.horizontal_wrapped(|ui| {
             ui.label("Nom :");
@@ -505,6 +677,89 @@ impl RoutesTab {
                 route.push(start, leg_kind(self.straight));
             }
         });
+    }
+
+    fn generator_bar(&mut self, ui: &mut egui::Ui) {
+        let Some(g) = &mut self.generator else { return };
+        let (mut search, mut close) = (false, false);
+        ui.horizontal_wrapped(|ui| {
+            ui.add_enabled_ui(g.running.is_none(), |ui| {
+                ui.selectable_value(&mut g.by_time, false, "Distance");
+                ui.selectable_value(&mut g.by_time, true, "Durée");
+                if g.by_time {
+                    ui.add(two_units(&mut g.minutes, "h").range(20..=600));
+                } else {
+                    ui.add(DragValue::new(&mut g.km).range(2.0..=60.0).speed(0.1).max_decimals(1).suffix(" km"));
+                }
+                ui.label("D+");
+                ui.add(DragValue::new(&mut g.climb).range(0.0..=3000.0).speed(5.0).max_decimals(0).suffix(" m"));
+                ui.label("Allure sur le plat :");
+                ui.add(two_units(&mut g.pace, ":").range(180..=1200));
+            });
+            ui.separator();
+            if g.running.is_some() {
+                ui.add(egui::ProgressBar::new(g.progress).desired_width(120.0).show_percentage());
+                if ui.button("Arrêter").clicked() {
+                    g.stop();
+                }
+            } else {
+                let button = egui::Button::new(RichText::new("Proposer des boucles").strong());
+                search = ui.add_enabled(g.start.is_some(), button).on_disabled_hover_text("Choisis d'abord un départ").clicked();
+            }
+            close = ui.button("Fermer").clicked();
+        });
+        if search {
+            self.generate(&ui.ctx().clone());
+        }
+        if close {
+            self.close_generator();
+        }
+    }
+
+    fn proposals_bar(&mut self, ui: &mut egui::Ui) {
+        ui.add_space(4.0);
+        let Some(g) = &mut self.generator else { return };
+        let mut keep = false;
+        if g.proposals.is_empty() {
+            let text = match () {
+                _ if !g.message.is_empty() => g.message.as_str(),
+                _ if g.running.is_some() => "Recherche en cours : une vingtaine de secondes, un peu plus pour une longue sortie.",
+                _ if g.start.is_none() => "Clique sur la carte pour choisir le départ, un parking en forêt par exemple.",
+                _ => "Règle la distance ou la durée et le dénivelé, puis « Proposer des boucles ».",
+            };
+            ui.label(text);
+            return;
+        }
+        let before = g.chosen;
+        ui.horizontal_wrapped(|ui| {
+            for (i, p) in g.proposals.iter().enumerate() {
+                let time = (route::estimated_time(g.pace, p.meters, p.climb) / 60.0).round() as u32;
+                let repeats = if p.repeats > 0 { format!(" · montée ×{}", p.repeats + 1) } else { String::new() };
+                let text = format!(
+                    "{:.1} km · D+ {:.0} m · {}h{:02}\n{:.0} % sur chemins{repeats}",
+                    p.meters / 1000.0,
+                    p.climb,
+                    time / 60,
+                    time % 60,
+                    p.trails * 100.0
+                );
+                ui.selectable_value(&mut g.chosen, i, text);
+                ui.separator();
+            }
+            keep = ui
+                .button(RichText::new("Garder ce tracé").strong())
+                .on_hover_text("L'ajoute à tes tracés, pour l'ajuster, l'exporter ou l'envoyer sur la montre")
+                .clicked();
+        });
+        if let Some(note) = g.shortfall() {
+            ui.label(RichText::new(note).color(ui.visuals().warn_fg_color));
+        }
+        if g.chosen != before {
+            self.fit_view();
+        }
+        if keep {
+            self.keep_proposal();
+        }
     }
 
     fn summary(&mut self, ui: &mut egui::Ui, track: &Track, export_dir: &mut String) {
@@ -528,14 +783,7 @@ impl RoutesTab {
             }
             ui.separator();
             ui.label("Allure sur le plat :");
-            let pace = DragValue::new(&mut route.pace).range(180..=1200).speed(1.0);
-            ui.add(
-                pace.custom_formatter(|v, _| format!("{}:{:02}", v as u32 / 60, v as u32 % 60))
-                    .custom_parser(|s| {
-                        let (m, s) = s.split_once(':').unwrap_or((s, "0"));
-                        Some(m.trim().parse::<f64>().ok()? * 60.0 + s.trim().parse::<f64>().ok()?)
-                    }),
-            );
+            ui.add(two_units(&mut route.pace, ":").range(180..=1200));
             ui.label("/km");
             ui.separator();
             let busy = self.in_flight.is_some();
@@ -617,6 +865,8 @@ impl RoutesTab {
         let painter = ui.painter().with_clip_rect(rect);
         if let Some(track) = track {
             self.draw_track(&painter, &projector, track);
+        } else if let Some(start) = self.generator.as_ref().and_then(|g| g.start) {
+            draw_start(&painter, screen(&projector, start));
         }
         if let Some(track) = track
             && response.hovered()
@@ -631,6 +881,7 @@ impl RoutesTab {
             Basemap::OpenTopo => "© contributeurs OpenStreetMap, SRTM · © OpenTopoMap (CC-BY-SA) · BRouter",
         };
         let hint = match self.routes.get(self.selected) {
+            _ if self.generator.is_some() => "Clique sur la carte pour choisir le départ.",
             None => "Crée un tracé avec « + Tracé » ou importe un GPX.",
             Some(r) if r.waypoints.is_empty() => "Clique sur la carte pour placer le départ.",
             Some(r) if r.waypoints.len() == 1 => "Clique plus loin : le tracé suivra les chemins.",
@@ -650,11 +901,20 @@ impl RoutesTab {
         if !response.is_pointer_button_down_on() {
             self.pressed = None;
         }
-        let Some(route) = self.routes.get_mut(self.selected) else { return };
         let position = response.interact_pointer_pos().map(|p| {
             let p = projector.unproject(p.to_vec2());
             Pos::new(p.x(), p.y())
         });
+
+        if let Some(g) = &mut self.generator {
+            if response.clicked() && g.running.is_none() && position.is_some() {
+                g.start = position;
+                g.proposals.clear();
+                g.message.clear();
+            }
+            return;
+        }
+        let Some(route) = self.routes.get_mut(self.selected) else { return };
 
         if response.drag_started_by(egui::PointerButton::Primary) {
             match (pressed, position) {
@@ -703,6 +963,9 @@ impl RoutesTab {
     }
 
     fn target_at(&self, projector: &Projector, track: Option<&Track>, mouse: Pos2) -> Option<Target> {
+        if self.generator.is_some() {
+            return None;
+        }
         let route = self.routes.get(self.selected)?;
         let waypoint = (0..route.waypoints.len())
             .rev()
@@ -758,13 +1021,12 @@ impl RoutesTab {
             }
             painter.add(Shape::line(points, line));
         }
-        let Some(route) = self.routes.get(self.selected) else { return };
+        let Some(route) = self.shown_route() else { return };
         for i in (0..route.waypoints.len()).rev() {
             let center = screen(projector, self.shown_pos(route, i));
             if i == 0 {
-                painter.circle(center, 8.0, TRACK, Stroke::new(2.0, Color32::WHITE));
-                painter.text(center, Align2::CENTER_CENTER, "D", FontId::proportional(11.0), Color32::WHITE);
-            } else {
+                draw_start(painter, center);
+            } else if self.generator.is_none() {
                 painter.circle(center, 5.5, Color32::WHITE, Stroke::new(2.5, TRACK));
             }
         }
@@ -782,7 +1044,7 @@ impl RoutesTab {
         let (weak, text) = (ui.visuals().weak_text_color(), ui.visuals().text_color());
         let font = FontId::proportional(11.0);
         let Some(elevations) = track.elevations().filter(|_| track.length() > 1.0) else {
-            let message = match self.routes.get(self.selected) {
+            let message = match self.shown_route() {
                 Some(r) if r.waypoints.len() < 2 => "Le profil d'altitude apparaîtra ici.",
                 _ if self.in_flight.is_some() => "Calcul des altitudes…",
                 _ => "Altitudes indisponibles pour une partie du tracé.",
@@ -799,7 +1061,7 @@ impl RoutesTab {
         let middle = (min + max) / 2.0;
         let (low, high) = (min.min(middle - 25.0), max.max(middle + 25.0));
         let y_step = nice_step((high - low) / (plot.height() as f64 / 30.0).max(1.0));
-        let (low, high) = ((low / y_step).floor() * y_step, (high / y_step).ceil() * y_step);
+        let first_tick = (low / y_step).ceil();
         let length = track.length();
         let at = |dist: f64, ele: f64| {
             let y = plot.bottom() - ((ele - low) / (high - low)) as f32 * plot.height();
@@ -807,8 +1069,8 @@ impl RoutesTab {
         };
 
         let grid = Stroke::new(1.0, weak.gamma_multiply(0.25));
-        for i in 0..=((high - low) / y_step).round() as usize {
-            let ele = low + i as f64 * y_step;
+        for i in 0..=(high / y_step - first_tick).max(0.0) as usize {
+            let ele = (first_tick + i as f64) * y_step;
             let y = at(0.0, ele).y;
             painter.hline(plot.x_range(), y, grid);
             painter.text(Pos2::new(plot.left() - 6.0, y), Align2::RIGHT_CENTER, format!("{ele:.0} m"), font.clone(), weak);
@@ -818,8 +1080,13 @@ impl RoutesTab {
         for i in 0..=(km / x_step + 1e-9) as usize {
             let d = i as f64 * x_step;
             let label = if x_step < 1.0 { format!("{d:.1} km") } else { format!("{d:.0} km") };
-            let align = if i == 0 { Align2::LEFT_TOP } else { Align2::CENTER_TOP };
-            painter.text(Pos2::new(at(d * 1000.0, low).x, plot.bottom() + 4.0), align, label, font.clone(), weak);
+            let x = at(d * 1000.0, low).x;
+            let align = match i {
+                0 => Align2::LEFT_TOP,
+                _ if x > plot.right() - 15.0 => Align2::RIGHT_TOP,
+                _ => Align2::CENTER_TOP,
+            };
+            painter.text(Pos2::new(x, plot.bottom() + 4.0), align, label, font.clone(), weak);
         }
 
         // Une colonne par pixel au plus : assez fin, et le remplissage reste simple à trianguler.
@@ -852,12 +1119,30 @@ impl RoutesTab {
         let here = at(track.points[i].dist, elevations[i]);
         painter.vline(here.x, plot.y_range(), Stroke::new(1.0, weak));
         painter.circle(here, 5.0, TRACK, Stroke::new(2.0, ui.visuals().panel_fill));
-        let slope = track.slope(&elevations, i);
+        // Le « + 0.0 » évite d'afficher « -0 % ».
+        let slope = track.slope(&elevations, i).round() + 0.0;
         let label = format!("{:.2} km · {:.0} m · pente {slope:+.0} %", track.points[i].dist / 1000.0, elevations[i]);
         let galley = painter.layout_no_wrap(label, FontId::proportional(12.0), text);
         let x = (here.x - galley.size().x / 2.0).clamp(plot.left(), (plot.right() - galley.size().x).max(plot.left()));
         painter.galley(Pos2::new(x, rect.top()), galley, text);
     }
+}
+
+fn draw_start(painter: &egui::Painter, center: Pos2) {
+    painter.circle(center, 8.0, TRACK, Stroke::new(2.0, Color32::WHITE));
+    painter.text(center, Align2::CENTER_CENTER, "D", FontId::proportional(11.0), Color32::WHITE);
+}
+
+/// Champ en deux unités (« 6:30 » ou « 1h30 »), stocké dans la plus petite.
+fn two_units<'a>(value: &'a mut u32, separator: &'static str) -> DragValue<'a> {
+    DragValue::new(value)
+        .speed(1.0)
+        .custom_formatter(move |v, _| format!("{}{separator}{:02}", v as u32 / 60, v as u32 % 60))
+        .custom_parser(move |s| {
+            let (big, small) = s.split_once(separator).unwrap_or((s, "0"));
+            let small = if small.trim().is_empty() { "0" } else { small };
+            Some(big.trim().parse::<f64>().ok()? * 60.0 + small.trim().parse::<f64>().ok()?)
+        })
 }
 
 fn search_id() -> egui::Id {
@@ -1034,6 +1319,39 @@ mod tests {
         r.frame(vec![egui::Event::PointerMoved(pos2(100.0, 500.0))]);
         r.frame(vec![]);
         assert_eq!(r.tab.cursor, None);
+    }
+
+    #[test]
+    fn generator_flow() {
+        let mut r = Robot::new();
+        r.tab.open_generator();
+        r.frame(vec![]);
+        // Un clic choisit le départ au lieu de modifier le tracé ouvert.
+        r.click(A, PointerButton::Primary);
+        assert!(r.route().waypoints.is_empty());
+        let start = r.tab.generator.as_ref().unwrap().start.expect("départ");
+        let ctx = r.ctx.clone();
+        r.tab.generate(&ctx);
+        let id = r.tab.generator.as_ref().unwrap().running.clone().unwrap();
+
+        // Une vraie recherche, sur des chemins simulés.
+        let goal = r.tab.generator.as_ref().unwrap().goal(start);
+        let net = crate::network::tests::grid(start, 3600.0, 200.0, |x, y| 40.0 * ((x / 400.0).sin() + (y / 500.0).cos()));
+        let effort = generator::Effort { time: std::time::Duration::from_secs(1), sketches: 500 };
+        let list = generator::generate(&goal, &net, effort, |_| (), |_| true).unwrap();
+        // La réponse d'une recherche abandonnée est ignorée.
+        r.tab.tx.send(Event::Proposals(Arc::new(AtomicBool::new(false)), Ok(list.clone()))).unwrap();
+        r.frame(vec![]);
+        assert!(r.tab.generator.as_ref().unwrap().proposals.is_empty());
+        r.tab.tx.send(Event::Proposals(id, Ok(list))).unwrap();
+        (0..3).for_each(|_| r.frame(vec![]));
+        assert!(!r.tab.generator.as_ref().unwrap().proposals.is_empty());
+
+        r.tab.keep_proposal();
+        r.frame(vec![]);
+        assert!(r.tab.generator.is_none());
+        assert_eq!((r.tab.routes.len(), r.tab.selected), (2, 1));
+        assert!(r.tab.routes[1].is_loop() && r.tab.routes[1].track(&r.tab.legs).complete);
     }
 
     #[test]

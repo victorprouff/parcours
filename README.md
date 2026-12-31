@@ -35,6 +35,9 @@ dessiner des tracés sur une carte, avec leur dénivelé, et de les exporter en 
 - Clic pour ajouter un point : le tracé suit les chemins, ou va en ligne droite.
   Glisser un point ou le tracé pour l'ajuster, clic droit sur un point pour le supprimer.
 - Cliquer sur un point existant y fait repasser (boucle, aller-retour).
+- Génération de boucles : choisis un départ, une distance ou une durée et un dénivelé,
+  et l'app en propose jusqu'à trois, à 10 % près sur la distance ou la durée, à ajuster
+  ensuite. Là où le relief manque, elle répète une montée, et prévient si ça ne suffit pas.
 - Profil d'altitude lié à la carte : distance, altitude et pente sous la souris.
 - Distance, D+, D− et durée estimée (100 m de montée comptent comme 1 km de plat).
 - Envoi sur la montre par USB, avec des repères aux bifurcations et aux sommets.
@@ -43,7 +46,8 @@ dessiner des tracés sur une carte, avec leur dénivelé, et de les exporter en 
 
 Cet onglet a besoin d'Internet pour la carte et pour calculer un nouveau tronçon. Les points
 du tracé sont envoyés à [BRouter](https://brouter.de) (chemins, données OpenStreetMap) et à
-l'[IGN](https://geoservices.ign.fr) (altitudes). Hors de France, les altitudes sont celles
+l'[IGN](https://geoservices.ign.fr) (altitudes). La génération de boucles télécharge les chemins
+du secteur par [Overpass](https://overpass-api.de) et ne marche qu'en France. Hors de France, les altitudes sont celles
 de BRouter, moins précises.
 
 ## Installation
@@ -86,7 +90,13 @@ Pour une séance :
 3. Clique sur **Exporter en .fit**, puis éjecte la montre : elle importe le fichier
    dans `GARMIN/Workouts` et l'entraînement apparaît dans le menu Entraînements.
 
-Pour un tracé :
+Pour générer une boucle : onglet **Tracés**, **Générer une boucle**, clique sur la carte pour
+le départ, règle la distance (ou la durée) et le D+, puis **Proposer des boucles**. La recherche
+prend une vingtaine de secondes. **Garder ce tracé** l'ajoute à ta liste.
+
+![Génération de boucles](docs/generer.png)
+
+Pour envoyer un tracé sur la montre :
 
 1. Branche la montre et clique sur **Envoyer sur la montre**, puis éjecte-la.
 2. Sur la montre (Instinct 2) : GPS, choisis une activité, maintiens MENU, puis
@@ -123,7 +133,9 @@ l'application macOS (Intel et Apple Silicon), et les attache à une Release GitH
 - `src/app.rs` : fenêtre et onglet « Séances ».
 - `src/routes_ui.rs` : onglet « Tracés » (carte et profil).
 - `src/route.rs` : modèle de tracé, distance et dénivelé.
-- `src/geo.rs` : services en ligne (chemins, altitudes, lieux) ; `cargo test -- --ignored`
+- `src/generator.rs` : recherche de boucles et de montées à répéter.
+- `src/network.rs` : réseau des chemins d'un secteur et trajets.
+- `src/geo.rs` : services en ligne (chemins, altitudes, lieux) ; `cargo test -- --ignored --test-threads=1`
   les interroge pour de vrai.
 - `src/gpx.rs` : lecture et écriture GPX.
 - `src/course.rs` : repères et fichier FIT « course » pour la montre.

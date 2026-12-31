@@ -1,12 +1,18 @@
-//! Services en ligne : chemins (BRouter), altitudes et recherche de lieux (IGN).
+//! Services en ligne : chemins (BRouter et OpenStreetMap), altitudes et recherche de lieux (IGN).
 //! Ces appels bloquent : à lancer dans un autre fil que l'interface.
 
 use crate::course::{Turn, TurnKind};
+use crate::generator::{self, Effort, Goal, Proposal};
+use crate::network::{Network, Way};
 use crate::route::{LegKey, LegKind, Point, Pos, densify};
+use serde::Deserialize;
 use serde_json::{Value, json};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 const ROUTER: &str = "https://brouter.de/brouter";
+/// Serveur public de données OpenStreetMap.
+const PATHS: &str = "https://overpass-api.de/api/interpreter";
 const ELEVATION: &str = "https://data.geopf.fr/altimetrie/1.0/calcul/alti/rest/elevation.json";
 const SEARCH: &str = "https://data.geopf.fr/geocodage/search";
 /// L'IGN accepte 5000 points par requête.
@@ -36,7 +42,7 @@ fn agent() -> ureq::Agent {
 fn body(response: Result<ureq::http::Response<ureq::Body>, ureq::Error>) -> Result<String, String> {
     let mut response = response.map_err(|_| "service injoignable (es-tu connecté à Internet ?)".to_string())?;
     let status = response.status();
-    let text = response.body_mut().read_to_string().map_err(|e| format!("réponse illisible : {e}"))?;
+    let text = response.body_mut().with_config().limit(64 << 20).read_to_string().map_err(|e| format!("réponse illisible : {e}"))?;
     if status.is_success() {
         Ok(text)
     } else {
@@ -62,17 +68,110 @@ pub fn compute(job: Job) -> Result<(Vec<Point>, Vec<Turn>), String> {
 }
 
 fn trail(from: Pos, to: Pos) -> Result<(Vec<Point>, Vec<Turn>), String> {
-    let lonlats = format!("{:.6},{:.6}|{:.6},{:.6}", from.lon(), from.lat(), to.lon(), to.lat());
+    let text = router(&format!("{:.6},{:.6}|{:.6},{:.6}", from.lon(), from.lat(), to.lon(), to.lat()))?;
+    parse_trail(&text).ok_or_else(|| UNEXPECTED.into())
+}
+
+const UNEXPECTED: &str = "réponse inattendue du calcul de chemins";
+
+/// Limites de la recherche proprement dite, une fois le secteur téléchargé.
+const SEARCH_EFFORT: Effort = Effort { time: Duration::from_secs(8), sketches: 6000 };
+
+/// Secteur gardé en mémoire, pour relancer une recherche au même endroit sans le retélécharger.
+pub type NetworkCache = Arc<Mutex<Option<Network>>>;
+
+/// Cherche des boucles : télécharge les chemins et le relief du secteur, puis travaille en local.
+pub fn find_loops(goal: &Goal, cache: &NetworkCache, mut progress: impl FnMut(f32) -> bool) -> Result<Vec<Proposal>, String> {
+    let radius = generator::needed_radius(goal);
+    let mut cache = cache.lock().map_err(|_| "erreur interne")?;
+    let known = cache.as_ref().is_some_and(|n| n.center.distance(goal.start) + radius <= n.radius + 100.0);
+    if !known {
+        *cache = Some(download_network(goal.start, radius, &mut progress)?);
+    }
+    let net = cache.as_ref().ok_or("erreur interne")?;
+    let refine = |points: &mut [Point]| {
+        let _ = fill_elevations(points, false);
+    };
+    generator::generate(goal, net, SEARCH_EFFORT, refine, |p| progress(0.4 + 0.6 * p))
+}
+
+fn download_network(center: Pos, radius: f64, progress: &mut impl FnMut(f32) -> bool) -> Result<Network, String> {
+    #[derive(Deserialize)]
+    struct Answer {
+        elements: Vec<Way>,
+    }
+    let mut step = |p| if progress(p) { Ok(()) } else { Err("arrêtée.".to_string()) };
+    step(0.02)?;
+    let (a, b) = (center.offset(-radius, -radius), center.offset(radius, radius));
+    let query = format!(
+        "[out:json][timeout:25];way[highway][area!=yes]({:.5},{:.5},{:.5},{:.5});out body geom qt;",
+        a.lat(),
+        a.lon(),
+        b.lat(),
+        b.lon()
+    );
+    let ask = || body(agent().post(PATHS).send_form([("data", query.as_str())]));
+    let text = ask().or_else(|_| {
+        // Serveur public parfois débordé : une seconde chance suffit en général.
+        std::thread::sleep(Duration::from_secs(5));
+        ask()
+    });
+    let text = text.map_err(|e| format!("téléchargement des chemins : {e}"))?;
+    let answer: Answer = serde_json::from_str(&text).map_err(|_| "téléchargement des chemins : réponse inattendue")?;
+    let mut net = Network::new(center, radius, &answer.elements);
+    if net.len() == 0 {
+        return Err("aucun chemin dans ce secteur".into());
+    }
+    step(0.1)?;
+
+    // Trois demandes à la fois : l'IGN en accepte cinq par seconde.
+    let mut points = net.points();
+    let total = points.len().div_ceil(ELEVATION_BATCH);
+    for (i, group) in points.chunks_mut(3 * ELEVATION_BATCH).enumerate() {
+        std::thread::scope(|scope| {
+            let tasks: Vec<_> =
+                group.chunks_mut(ELEVATION_BATCH).map(|batch| scope.spawn(|| fill_elevations(batch, true))).collect();
+            tasks.into_iter().try_for_each(|t| t.join().unwrap_or(Err("erreur interne".into())))
+        })
+        .map_err(|e| format!("téléchargement du relief : {e}"))?;
+        step(0.1 + 0.3 * (3 * (i + 1)).min(total) as f32 / total as f32)?;
+    }
+    net.set_elevations(&points);
+    if net.has_elevations() { Ok(net) } else { Err("relief indisponible ici : la recherche ne marche qu'en France".into()) }
+}
+
+/// Pauses avant de redemander un calcul quand le serveur public se dit débordé.
+const RETRY_PAUSES: [Duration; 2] = [Duration::from_secs(8), Duration::from_secs(15)];
+
+fn router(lonlats: &str) -> Result<String, String> {
+    let mut pauses = RETRY_PAUSES.iter();
+    loop {
+        match router_once(lonlats) {
+            Err(e) if is_busy(&e) => match pauses.next() {
+                Some(pause) => std::thread::sleep(*pause),
+                None => return Err("le serveur de calcul de chemins est débordé. Réessaie dans quelques minutes.".into()),
+            },
+            Err(e) => return Err(explain(e)),
+            Ok(text) => return Ok(text),
+        }
+    }
+}
+
+/// « Please, retry later! » (trop de demandes) ou calcul interrompu au profit d'un autre.
+fn is_busy(error: &str) -> bool {
+    error.contains("retry later") || error.contains("watchdog") || error.contains("erreur 429") || error.contains("erreur 503")
+}
+
+fn router_once(lonlats: &str) -> Result<String, String> {
     let request = agent()
         .get(ROUTER)
-        .query("lonlats", &lonlats)
+        .query("lonlats", lonlats)
         .query("profile", "hiking-mountain")
         .query("alternativeidx", "0")
         .query("format", "geojson")
         // Demande les indications de virage.
         .query("timode", "2");
-    let text = body(request.call()).map_err(explain)?;
-    parse_trail(&text).ok_or_else(|| "réponse inattendue du calcul de chemins".into())
+    body(request.call())
 }
 
 fn explain(error: String) -> String {
@@ -180,6 +279,7 @@ fn parse_place(feature: &Value) -> Option<Place> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::generator::Size;
     use crate::route::{Legs, Route, climb};
 
     #[test]
@@ -192,10 +292,40 @@ mod tests {
         assert!(parse_trail(r#"{"features":[]}"#).is_none());
         assert_eq!(parse_elevations(r#"{"elevations":[122.51,-99999.0,3]}"#), Some(vec![Some(122.51), None, Some(3.0)]));
         assert!(explain("erreur 400 : to-position not mapped in existing datafile".into()).contains("aucun chemin"));
+        assert!(is_busy("erreur 403 : Please, retry later!") && !is_busy("erreur 400 : not mapped"));
         let place = serde_json::from_str(
             r#"{"geometry":{"coordinates":[2.69,48.42]},"properties":{"name":["Fontainebleau"],"category":["administratif"],"postcode":["77300"]}}"#,
         );
         assert_eq!(parse_place(&place.unwrap()).unwrap().name, "Fontainebleau (administratif, 77300)");
+    }
+
+    /// De vraies recherches : `cargo test -- --ignored --nocapture`.
+    fn check_generator(start: Pos, size: Size, climb: f64) -> Vec<Proposal> {
+        let goal = Goal { start, size, climb, pace: 390 };
+        let began = std::time::Instant::now();
+        let list = find_loops(&goal, &NetworkCache::default(), |_| true).unwrap();
+        println!("{:.0} s de recherche", began.elapsed().as_secs_f32());
+        for p in &list {
+            let minutes = crate::route::estimated_time(goal.pace, p.meters, p.climb) / 60.0;
+            println!("{} | {:.1} km, +{:.0} m, {minutes:.0} min, {:.0} % chemins", p.route.name, p.meters / 1000.0, p.climb, p.trails * 100.0);
+            assert!(p.route.is_loop() && p.route.track(&p.legs).complete);
+            assert!((p.ratio - 1.0).abs() <= generator::SIZE_TOLERANCE);
+        }
+        list
+    }
+
+    #[test]
+    #[ignore]
+    fn online_generator_hills() {
+        let list = check_generator(Pos::new(7.02, 48.04), Size::Meters(15_000.0), 800.0);
+        assert!((list[0].climb - 800.0).abs() < 120.0);
+    }
+
+    #[test]
+    #[ignore]
+    fn online_generator_flat() {
+        let list = check_generator(Pos::new(2.60, 48.40), Size::Meters(15_000.0), 300.0);
+        assert!((list[0].climb - 300.0).abs() < 45.0);
     }
 
     /// Interroge les vrais services : `cargo test -- --ignored`.
